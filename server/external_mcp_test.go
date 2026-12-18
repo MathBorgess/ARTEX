@@ -27,6 +27,10 @@ func TestExternalMCPToolSelection(t *testing.T) {
 			t.Fatalf("setting %q exposed %+v", tc.setting, got)
 		}
 	}
+	allow := externalMCPAllow("mcp__bughunter__bughunter_get_finding")
+	if !externalMCPAllowsServer("bughunter", allow) || externalMCPAllowsServer("unrelated", allow) {
+		t.Fatal("unselected MCP server would be discovered")
+	}
 }
 
 func TestExternalMCPRunnerReceivesOnlyIntentScope(t *testing.T) {

@@ -210,7 +210,7 @@ func (s *Server) externalMCPTools(ctx context.Context, info agent.SandboxRunInfo
 	ctx = intercept.WithTargetScope(ctx, scope)
 	var tools []actool.CoreTool
 	for _, m := range rows {
-		if !want[m.ID] || !m.Enabled || m.Transport != "stdio" || gated[m.Name] {
+		if !want[m.ID] || !m.Enabled || m.Transport != "stdio" || gated[m.Name] || !externalMCPAllowsServer(m.Name, allow) {
 			continue
 		}
 		cl, err := connectTaskMCP(ctx, m)
@@ -235,6 +235,16 @@ func externalMCPAllow(value string) map[string]bool {
 		}
 	}
 	return allow
+}
+
+func externalMCPAllowsServer(serverName string, allow map[string]bool) bool {
+	prefix := "mcp__" + serverName + "__"
+	for toolName := range allow {
+		if strings.HasPrefix(toolName, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func filterExternalMCPTools(found []actool.CoreTool, allow map[string]bool) []actool.CoreTool {
