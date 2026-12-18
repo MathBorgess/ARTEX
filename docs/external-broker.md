@@ -119,7 +119,10 @@ must pass. Target-bearing messages are refused before DNS resolution. Changed
 hook input is refused. The broker rechecks the lease, task, scope, context and
 proposal before committing running. The ledger pins the tool, argument values,
 target, lease epoch and operator. Older pending calls without a pinned grant
-expire. A successful receipt includes result (message, untrusted, sha256) and
+expire. The running commit waits for in-flight block-rule edits and evaluates
+the current task and global rules under that lock. A block committed later
+applies to subsequent starts; a future network tool also needs a per-request
+sandbox check. A successful receipt includes result (message, untrusted, sha256) and
 evidence_id, a content digest local to the ledger. Worker result messages
 preserve Norma's untrusted text frame. Errors, results over 16 KiB or
 credential-pattern matches return a fixed `failed` receipt. This conservative

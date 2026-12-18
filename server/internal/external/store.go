@@ -9,6 +9,8 @@ import (
 	"errors"
 	"strconv"
 	"time"
+
+	"github.com/Autumn-27/artex/db"
 )
 
 type task struct {
@@ -43,7 +45,7 @@ func (p postgres) update(ctx context.Context, id int64, fn func(task, *ledger) e
 	err = tx.QueryRowContext(ctx, `SELECT exploration_id, control_mode, updated_at, deadline_at,
    status IN ('created','running') AND NOT paused AND NOT queued
    AND target_gate AND NOT target_gate_opt_out AND NOT turbo
-   FROM tasks WHERE id=$1 AND deleted_at IS NULL AND archived_at IS NULL FOR UPDATE`, id).Scan(&exp, &mode, &t.UpdatedAt, &deadline, &t.Active)
+   FROM tasks WHERE id=$1 AND deleted_at IS NULL AND archived_at IS NULL FOR NO KEY UPDATE`, id).Scan(&exp, &mode, &t.UpdatedAt, &deadline, &t.Active)
 	if errors.Is(err, sql.ErrNoRows) || err == nil && mode != "external" {
 		return errForbidden
 	}
@@ -128,6 +130,18 @@ func (p postgres) update(ctx context.Context, id int64, fn func(task, *ledger) e
 				return err
 			}
 		}
+		if ev.Kind == running {
+			// Serialize this final authorization with operator edits of block
+			// rules. A block committed before start must veto dispatch; a new
+			// edit waits until the running transition commits.
+			c := l.lookupCall(ev.CallID)
+			if c == nil {
+				return errForbidden
+			}
+			if err := lockDenyRules(ctx, tx, id, c.Target); err != nil {
+				return err
+			}
+		}
 		if ev.Kind == pending || ev.Kind == running {
 			// A tool-row lock can outlive the lease or task deadline. The
 			// callback's earlier time snapshot must not authorize dispatch.
@@ -170,6 +184,40 @@ func (p postgres) update(ctx context.Context, id int64, fn func(task, *ledger) e
 		}
 	}
 	return tx.Commit()
+}
+
+func lockDenyRules(ctx context.Context, tx *sql.Tx, taskID int64, target string) error {
+	if target == "" {
+		return errForbidden
+	}
+	if _, err := tx.ExecContext(ctx, `LOCK TABLE task_intercept_rules, asset_intercept_rules IN SHARE MODE`); err != nil {
+		return err
+	}
+	rows, err := tx.QueryContext(ctx, `
+SELECT kind, pattern FROM task_intercept_rules
+ WHERE task_id=$1 AND enabled AND action='block'
+UNION ALL
+SELECT kind, pattern FROM asset_intercept_rules WHERE enabled`, taskID)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var rules []db.AssetInterceptRule
+	for rows.Next() {
+		var rule db.AssetInterceptRule
+		rule.Enabled = true
+		if err := rows.Scan(&rule.Kind, &rule.Pattern); err != nil {
+			return err
+		}
+		rules = append(rules, rule)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if _, _, blocked := db.MatchAssetInterceptRules(rules, []string{target}, []string{target}, nil); blocked {
+		return errForbidden
+	}
+	return nil
 }
 
 func lockBinding(ctx context.Context, tx *sql.Tx, name string) error {

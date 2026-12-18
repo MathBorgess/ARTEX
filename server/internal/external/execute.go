@@ -88,6 +88,10 @@ func (b *Broker) execute(id int64, accepted call) {
 			output, _ := json.Marshal(receipt{Untrusted: true, Message: message, SHA256: digest(message)})
 			post(output)
 			state = succeeded
+		} else {
+			// A rejected start has not dispatched echo. If its commit was
+			// ambiguous, the finalizer still quarantines a running row.
+			state = denied
 		}
 	} else {
 		message, state = b.runWorker(ctx, id, accepted, input, live, start)
