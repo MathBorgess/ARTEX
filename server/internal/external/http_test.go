@@ -194,6 +194,71 @@ func TestHTTPRoundTrip(t *testing.T) {
 	}
 }
 
+func TestPollingWhilePausedPreservesPendingApproval(t *testing.T) {
+	f := setup(t)
+	id := f.submit()
+	f.m.Lock()
+	f.m.task.Active = false
+	f.m.task.Paused = true
+	f.m.Unlock()
+	f.get("/state")
+	if got := field[string](t, f.status(), "status"); got != pending {
+		t.Fatalf("poll changed pending status while paused: %s", got)
+	}
+	f.m.Lock()
+	f.m.task.Active = true
+	f.m.task.Paused = false
+	f.m.Unlock()
+	if got := field[string](t, f.status(), "status"); got != pending {
+		t.Fatalf("pending approval did not survive resume: %s", got)
+	}
+	if id == 0 || f.hits.Load() != 0 {
+		t.Fatal("paused polling executed a call")
+	}
+}
+
+func TestIntentCloseAuditDistinguishesOutcomes(t *testing.T) {
+	f := setup(t)
+	path := fmt.Sprintf("/intents/%d/transition", f.intent)
+	f.post(200, path, `"action":"complete","reason":"fixture done"`)
+	f.post(200, path, `"action":"complete","reason":"fixture done"`)
+	f.post(409, path, `"action":"cancel","reason":"fixture done"`)
+	f.post(409, path, `"action":"complete","reason":"different reason"`)
+	f.post(409, f.work+"/close", fmt.Sprintf(`"intent_id":%d,"reason":"worker closed"`, f.intent))
+	state := f.get("/state")
+	if !strings.Contains(state, `"close_kind":"intent_completed"`) || !strings.Contains(state, `"close_reason":"fixture done"`) {
+		t.Fatal(state)
+	}
+	activity := f.get("/activity")
+	if strings.Count(activity, `"kind":"intent_completed"`) != 1 || !strings.Contains(activity, `"reason":"fixture done"`) {
+		t.Fatal(activity)
+	}
+}
+
+func TestControllerStatePagesLargeIntents(t *testing.T) {
+	f := setup(t)
+	if err := f.m.update(t.Context(), 7, func(_ task, l *ledger) error {
+		for n := 0; n < 86; n++ {
+			l.Intents = append(l.Intents, &intent{ID: int64(1000 + n), ControllerID: l.ControllerID, Purpose: strings.Repeat("&", 1024), Target: "lab.invalid"})
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	first := f.get("/state")
+	if len(first) >= 512<<10 || field[int](t, first, "intents_total") != 87 || field[int](t, first, "next_intent_cursor") != 8 {
+		t.Fatalf("unbounded controller state: %d bytes, %.200s", len(first), first)
+	}
+	last := f.req(200, f.token, "GET", api+"/state?"+f.query+"&intent_cursor=80", "")
+	var page struct {
+		Intents []intent `json:"intents"`
+	}
+	if err := json.Unmarshal([]byte(last), &page); err != nil || len(page.Intents) != 7 {
+		t.Fatalf("last page: %v, intents=%d", err, len(page.Intents))
+	}
+	f.req(400, f.token, "GET", api+"/state?"+f.query+"&intent_cursor=88", "")
+}
+
 func TestInvalidCallsAndIdentity(t *testing.T) {
 	f := setup(t)
 	for _, pair := range [][2]string{{"echo", "Bash"}, {"echo", "ExecuteExtraTool"}, {"message", "other"}, {"fixture", "Bearer sensitive"}, {"fixture", ""}, {"\"fixture\"", "\"fixture\",\"message\":\"duplicate\""}, {"\"fixture\"", "\"fixture\",\"extra\":true"}} {

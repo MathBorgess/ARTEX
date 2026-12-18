@@ -14,6 +14,7 @@ import (
 type task struct {
 	ID     int64
 	Active bool
+	Paused bool
 	Scope  map[string]bool
 	Now    time.Time
 }
@@ -40,8 +41,9 @@ func (p postgres) update(ctx context.Context, id int64, fn func(task, *ledger) e
 	var mode string
 	err = tx.QueryRowContext(ctx, `SELECT exploration_id, control_mode,
    status IN ('created','running') AND NOT paused AND NOT queued
-   AND target_gate AND NOT target_gate_opt_out AND NOT turbo AND (deadline_at IS NULL OR deadline_at > clock_timestamp())
-   FROM tasks WHERE id=$1 AND deleted_at IS NULL AND archived_at IS NULL FOR UPDATE`, id).Scan(&exp, &mode, &t.Active)
+   AND target_gate AND NOT target_gate_opt_out AND NOT turbo AND (deadline_at IS NULL OR deadline_at > clock_timestamp()),
+   status IN ('created','running') AND paused AND NOT queued
+   FROM tasks WHERE id=$1 AND deleted_at IS NULL AND archived_at IS NULL FOR UPDATE`, id).Scan(&exp, &mode, &t.Active, &t.Paused)
 	if errors.Is(err, sql.ErrNoRows) || err == nil && mode != "external" {
 		return errForbidden
 	}
@@ -50,9 +52,15 @@ func (p postgres) update(ctx context.Context, id int64, fn func(task, *ledger) e
 	}
 	// Only explicit, operator-approved roots. An inferred coverage entry is
 	// never authority. This slice permits exact matches, no suffix expansion.
-	rows, err := tx.QueryContext(ctx, `SELECT pattern FROM task_intercept_rules
- WHERE task_id=$1 AND enabled AND action='allow' AND kind IN ('exact_domain','exact_ip','cidr','domain_suffix')
- ORDER BY id LIMIT 129 FOR SHARE`, id)
+	rows, err := tx.QueryContext(ctx, `WITH local_grants AS (
+   SELECT pattern AS value FROM task_intercept_rules
+    WHERE task_id=$1 AND enabled AND action='allow' AND kind IN ('exact_domain','exact_ip','cidr','domain_suffix')
+    FOR SHARE
+ ), frozen_grants AS (
+   SELECT value FROM task_scope_egress WHERE task_id=$1 FOR SHARE
+ ) SELECT value FROM (
+   SELECT value FROM local_grants UNION SELECT value FROM frozen_grants
+ ) grants ORDER BY value LIMIT 129`, id)
 	if err != nil {
 		return err
 	}
@@ -92,6 +100,22 @@ func (p postgres) update(ctx context.Context, id int64, fn func(task, *ledger) e
 	if len(l.Events) == prev {
 		return tx.Commit()
 	} // reads and idempotent replays
+	// An external task has no internal engine to stamp its first run. Start
+	// its configured wall-clock budget when the harness first attaches, in
+	// the same transaction as the durable attach event.
+	for _, ev := range l.Events[prev:] {
+		if ev.Kind == "attached" {
+			if _, err := tx.ExecContext(ctx, `UPDATE tasks SET
+			 first_run_at=COALESCE(first_run_at, clock_timestamp()),
+			 deadline_at=CASE WHEN first_run_at IS NOT NULL THEN deadline_at
+			   WHEN timeout_seconds>0 THEN clock_timestamp()+make_interval(secs=>timeout_seconds)
+			   ELSE NULL END
+			 WHERE id=$1`, id); err != nil {
+				return err
+			}
+			break
+		}
+	}
 	for _, ev := range l.Events[prev:] {
 		// A proposal may have waited on the task lock since checking its
 		// binding. Pin the exact built-in through the admission/start commit.
@@ -99,6 +123,18 @@ func (p postgres) update(ctx context.Context, id int64, fn func(task, *ledger) e
 		if (ev.Kind == pending || ev.Kind == running) && ev.Tool != probe {
 			if err := lockBinding(ctx, tx, ev.Tool); err != nil {
 				return err
+			}
+		}
+		if ev.Kind == pending || ev.Kind == running {
+			// A tool-row lock can outlive the lease or task deadline. The
+			// callback's earlier time snapshot must not authorize dispatch.
+			var now time.Time
+			var deadline *time.Time
+			if err := tx.QueryRowContext(ctx, `SELECT clock_timestamp(), deadline_at FROM tasks WHERE id=$1`, id).Scan(&now, &deadline); err != nil {
+				return err
+			}
+			if !now.Before(l.LeaseEnd) || deadline != nil && !now.Before(*deadline) {
+				return errForbidden
 			}
 		}
 		meta, err := json.Marshal(ev)

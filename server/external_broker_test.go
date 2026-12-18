@@ -75,6 +75,7 @@ func TestBrokerPostgresReplay(t *testing.T) {
 	}
 	defer pg.Close()
 	row, err := pg.CreateTaskWithOptions("offline fixture", "inspect fixture", db.TaskCreateOptions{
+		TimeoutSeconds: 60,
 		InterceptRules: []db.TaskInterceptRuleInput{{Enabled: true, Action: "allow", Kind: "exact_domain", Pattern: "lab.invalid"}},
 	})
 	if err != nil {
@@ -130,6 +131,10 @@ func TestBrokerPostgresReplay(t *testing.T) {
 	}
 	token := request(200, operator, "POST", panel+"/credentials", "{}")["token"].(string)
 	a := request(200, token, "POST", api+"/controllers", `{"session_id":"root","harness":"fixture"}`)
+	var firstRun, deadline time.Time
+	if err := pg.QueryRow(`SELECT first_run_at, deadline_at FROM tasks WHERE id=$1`, row.ID).Scan(&firstRun, &deadline); err != nil || deadline.Before(firstRun.Add(59*time.Second)) {
+		t.Fatalf("external timeout did not start on attach: %v, first=%v deadline=%v", err, firstRun, deadline)
+	}
 	lease := fmt.Sprintf(`"controller_id":%v,"lease_epoch":%v`, a["controller_id"], a["lease_epoch"])
 	i := request(200, token, "POST", api+"/intents", `{`+lease+`,"session_id":"child","target":"lab.invalid","purpose":"offline"}`)
 	lease += fmt.Sprintf(`,"intent_id":%v`, i["intent_id"])

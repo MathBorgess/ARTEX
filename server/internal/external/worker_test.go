@@ -398,8 +398,12 @@ func TestWorkerLargeResultsStayOnReceipts(t *testing.T) {
 		t.Fatal(err)
 	}
 	summary := f.get("/state")
-	if len(summary) > 512<<10 || !field[bool](t, summary, "results_omitted") || !strings.Contains(summary, digest(message)) {
-		t.Fatal("oversized state or missing evidence")
+	if len(summary) > 512<<10 || field[int](t, summary, "calls_total") != 40 || field[int](t, summary, "next_call_cursor") != 8 || !strings.Contains(summary, digest(message)) {
+		t.Fatalf("oversized or unpaged state: %d bytes", len(summary))
+	}
+	last := f.req(200, f.token, "GET", api+"/state?"+f.query+"&call_cursor=32", "")
+	if len(last) > 512<<10 || strings.Contains(last, "next_call_cursor") {
+		t.Fatalf("last state page: %d bytes", len(last))
 	}
 	path := api + f.work + "/calls/status?" + f.query + fmt.Sprintf("&intent_id=%d&request_key=1", f.intent)
 	if !strings.Contains(f.req(200, f.token, "GET", path, ""), message) {

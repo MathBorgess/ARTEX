@@ -48,7 +48,13 @@ func externalOperations() []operation {
 			[]field{taskID, session, identifier("harness"), optional(identifier("version")), optional(identifier("model")), optional(identifier("model_source"))}},
 		{"controller_heartbeat", "Read the current controller lease and expiry.", post, task + "/controllers/{controller_id}/heartbeat", lease},
 		{"controller_detach", "Revoke this controller lease and close its intents without completing the task.", post, task + "/controllers/{controller_id}/detach", lease},
-		{"task_state", "Read scope, capacity, worker assignments, intents and calls for this task.", get, task + "/state", lease},
+		{"task_state", "Read scope, capacity, worker assignments and bounded pages of intents and calls. Follow next_intent_cursor and next_call_cursor.", get, task + "/state",
+			withLease(optional(field{name: "intent_cursor", schema: cursorField.schema, decode: cursorField.decode}),
+				optional(field{name: "call_cursor", schema: cursorField.schema, decode: cursorField.decode}),
+				optional(field{name: "limit", schema: map[string]any{"type": "integer", "minimum": 1, "maximum": 8}, decode: func(raw json.RawMessage) (any, bool) {
+					n, err := strconv.Atoi(string(raw))
+					return n, err == nil && n >= 1 && n <= 8
+				}}))},
 		{"intent_create", "Record an intent and its reasoning session in the declared scope.", post, task + "/intents",
 			withLease(session, textField("purpose", 1024), textField("target", 512), optional(id("source_id")))},
 		{"intent_transition", "Complete or cancel an intent with a reason.", post, task + "/intents/{intent_id}/transition", withLease(intentID, enum("action", "complete", "cancel"), reason)},

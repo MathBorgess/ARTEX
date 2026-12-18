@@ -59,6 +59,8 @@ type intent struct {
 	SessionID    string `json:"session_id,omitempty"`
 	Model        string `json:"model,omitempty"`
 	Closed       bool   `json:"closed"`
+	CloseKind    string `json:"close_kind,omitempty"`
+	CloseReason  string `json:"close_reason,omitempty"`
 }
 
 type instruction struct {
@@ -112,6 +114,7 @@ type event struct {
 	Tool          string    `json:"tool,omitempty"`
 	EvidenceID    string    `json:"evidence_id,omitempty"`
 	InstructionID int64     `json:"instruction_id,omitempty"`
+	Reason        string    `json:"reason,omitempty"`
 }
 
 type ledger struct {
@@ -197,6 +200,15 @@ func (l *ledger) sweep(t task) {
 		}
 		if t.Now.Before(c.Expires) && l.current(t, c) {
 			continue
+		}
+		// Pause blocks dispatch without consuming a pending operator decision.
+		// A read during the pause must not change what a later resume sees.
+		if c.State == pending && t.Paused && t.Now.Before(c.Expires) {
+			resumed := t
+			resumed.Active = true
+			if l.current(resumed, c) {
+				continue
+			}
 		}
 		state := "expired"
 		if c.State == running {

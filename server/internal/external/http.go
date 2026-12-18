@@ -252,6 +252,15 @@ func (b *Broker) serve(w http.ResponseWriter, r *http.Request, actor, op string)
 				return errForbidden
 			}
 			l.sweep(t)
+			if op == "submit" || op == "echo" {
+				// Another request may have persisted the same key while live
+				// discovery was in flight. Its durable receipt wins even if the
+				// catalog has since become unavailable.
+				if c, err := l.checkSubmission(t, check.proposal); c != nil || err != nil {
+					out = c
+					return err
+				}
+			}
 			i := l.lookupIntent(check.IntentID)
 			if !l.eligible(t, i) || i.Target != check.target || i.WorkerID != check.WorkerID || i.WorkerID == 0 {
 				return errForbidden
@@ -382,6 +391,44 @@ func (l *ledger) handle(t task, r *http.Request, actor, op string) (any, error) 
 		result["calls"] = l.Calls
 		if actor != "" {
 			result["instructions"] = l.Instructions
+		} else {
+			// A controller can ask for bounded pages; a large task must never
+			// lose its state endpoint because one JSON snapshot exceeds MCP's
+			// response limit. Operator state remains complete for the panel.
+			limit := 8
+			if raw := q.Get("limit"); raw != "" {
+				var err error
+				limit, err = strconv.Atoi(raw)
+				if err != nil || limit < 1 || limit > 8 || len(q["limit"]) != 1 {
+					return nil, errInvalid
+				}
+			}
+			intentCursor, callCursor := 0, 0
+			for _, entry := range []struct {
+				name string
+				to   *int
+				max  int
+			}{{"intent_cursor", &intentCursor, len(l.Intents)}, {"call_cursor", &callCursor, len(l.Calls)}} {
+				if raw := q.Get(entry.name); raw != "" {
+					var err error
+					*entry.to, err = strconv.Atoi(raw)
+					if err != nil || *entry.to < 0 || *entry.to > entry.max || len(q[entry.name]) != 1 {
+						return nil, errInvalid
+					}
+				}
+			}
+			intentEnd := min(intentCursor+limit, len(l.Intents))
+			callEnd := min(callCursor+limit, len(l.Calls))
+			result["intents"] = l.Intents[intentCursor:intentEnd]
+			result["calls"] = l.Calls[callCursor:callEnd]
+			result["intents_total"] = len(l.Intents)
+			result["calls_total"] = len(l.Calls)
+			if intentEnd < len(l.Intents) {
+				result["next_intent_cursor"] = intentEnd
+			}
+			if callEnd < len(l.Calls) {
+				result["next_call_cursor"] = callEnd
+			}
 		}
 		return result, nil
 	case "intent":
@@ -508,14 +555,26 @@ func (l *ledger) handle(t task, r *http.Request, actor, op string) (any, error) 
 			l.transition(t, c, "cancelled", 0)
 			return c, nil
 		}
+		kind := "worker_closed"
+		if op == "transition" {
+			kind = "intent_" + a.Action + "d"
+			if a.Action == "cancel" {
+				kind = "intent_cancelled"
+			}
+		}
 		if i.Closed {
+			if i.CloseKind != kind || i.CloseReason != a.Reason {
+				return nil, errConflict
+			}
 			return i, nil
 		}
 		if l.busy() && i.WorkerID != 0 {
 			return nil, errConflict
 		}
 		i.Closed = true
-		l.record(t, "closed", "", i, nil, 0)
+		i.CloseKind, i.CloseReason = kind, a.Reason
+		l.record(t, kind, "", i, nil, 0)
+		l.Events[len(l.Events)-1].Reason = a.Reason
 		return i, nil
 	case "enqueue":
 		var a struct {

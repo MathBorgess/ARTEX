@@ -78,10 +78,10 @@ are in [external.go](external.go) and [bootstrap.go](bootstrap.go). Here `T` is
 | Tool suffix | Internal HTTP request |
 | --- | --- |
 | preflight | GET /api/health without credentials |
-| task_create (bootstrap only) | POST /api/tasks, then POST /api/tasks/{id}/external/credentials with `{}` |
+| task_create (bootstrap only) | GET /api/external/capabilities, then POST /api/tasks and POST /api/tasks/{id}/external/credentials with `{}` |
 | controller_attach | POST T/controllers |
 | controller_heartbeat, controller_detach | POST T/controllers/{controller_id}/heartbeat or /detach |
-| task_state | GET T/state |
+| task_state | GET T/state; follow `next_intent_cursor` and `next_call_cursor` for pages of up to eight |
 | intent_create, intent_transition | POST T/intents or T/intents/{intent_id}/transition |
 | worker_open, worker_close | POST T/workers or W/close |
 | worker_tools | GET W/tools |

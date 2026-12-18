@@ -22,7 +22,7 @@ A controller credential has no access to these routes.
 | POST /credentials | {} | token, expires_at. Rotates the previous token and closes its contexts |
 | DELETE /credentials | empty | revoked |
 | POST /instructions | text | instruction_id, cursor, text, acked |
-| GET /state | empty | controller, controller_id, lease_epoch, lease_valid, expires_at, active, scope, limits, intents with worker IDs, calls and instructions |
+| GET /state | empty | controller, controller_id, lease_epoch, lease_valid, expires_at, active, scope, limits, all intents, calls and instructions |
 | GET /activity | cursor, limit | events, next_cursor |
 | POST /calls/{call_id}/decision | decision equal to approve or deny | receipt, HTTP 202 for checking or 200 for denial |
 
@@ -112,9 +112,11 @@ expire. A successful receipt includes result (message, untrusted, sha256) and
 evidence_id, a content digest local to the ledger. Worker result messages
 preserve Norma's untrusted text frame. Errors, results over 16 KiB or
 credential-pattern matches return a fixed `failed` receipt. This conservative
-filter can withhold ordinary taxonomy prose. Large controller state responses
-set `results_omitted` and retain evidence IDs. Read individual results with
-`GET W/calls/status`.
+filter can withhold ordinary taxonomy prose. Controller `GET /state` returns
+at most eight intents and eight calls per page, with totals and
+`next_intent_cursor` / `next_call_cursor`. Supply those cursors and optional
+`limit` (1–8) to continue. Large pages set `results_omitted` and retain
+evidence IDs. Read individual results with `GET W/calls/status`.
 
 Failure to establish permission denies or expires the call. A running
 call missing its receipt after ten seconds or losing authorization becomes
