@@ -4,13 +4,25 @@
 
 Hoje, criar uma task pelo MCP do ARTEX inicia o fluxo interno de decomposição de goals, planner e workers. Cada worker usa seu próprio modelo para escolher e chamar tools. Ao abrir Claude Code ou Codex como agente principal, o operador consegue consultar algumas informações do ARTEX, mas não consegue comandar a exploração inteira a partir desse harness: nem delegar trabalho a sessões de worker sob seu controle, nem escolher os argumentos de cada chamada, nem acompanhar a mesma execução no terminal e no painel.
 
-O objetivo confirmado é que **o harness externo escolha cada tool e seus argumentos**. O ARTEX deve fornecer os workers como contextos de execução, aplicar seus controles de escopo e segurança a cada chamada, persistir o resultado e exibir a execução. Enviar apenas intents para os workers autônomos existentes, ou aprovar propostas feitas pelo modelo interno deles, não atende a esse objetivo.
+O objetivo confirmado é que **o harness externo use seus próprios modelos para planejar, conduzir os workers e escolher cada tool e seus argumentos**. O ARTEX deve fornecer os workers como contextos de execução, aplicar seus controles de escopo e segurança a cada chamada, persistir o resultado e exibir a execução. Enviar apenas intents para os workers autônomos existentes, ou aprovar propostas feitas pelo modelo interno deles, não atende a esse objetivo. Os perfis de LLM configurados hoje no ARTEX não dão acesso às sessões e aos modelos do Codex ou do Claude Code.
 
 ## Solution
 
-Claude Code ou Codex será o ponto de entrada e o agente decisor da task. Depois de configurar a conexão MCP, o operador poderá iniciar uma task de controle externo ou se conectar a uma existente. O harness verá o escopo autorizado, as skills e tools disponíveis, criará intents, abrirá sessões de worker e enviará cada chamada de tool ao ARTEX. O ARTEX validará a chamada contra o catálogo da sessão, a autorização, o gate de alvo, as regras de comando, o orçamento e o sandbox; executará a tool; e registrará a decisão, o resultado e a evidência no grafo de exploração e no histórico de atividade. O harness receberá o resultado com um identificador estável da chamada e poderá decidir o próximo passo.
+Claude Code ou Codex será o ponto de entrada e o dono do loop de inferência. O operador escolherá um modelo disponível no próprio harness e conectará uma sessão autenticada ao ARTEX. O agente principal poderá delegar intents a sessões ou subagentes do mesmo harness; cada um usará o modelo selecionado ou outro modelo escolhido no harness para decidir suas próprias chamadas. Cada worker do ARTEX será o contexto de execução correspondente a uma dessas sessões de raciocínio, não um segundo agente com LLM próprio.
 
-Nesse modo, o ARTEX não executará seu planner nem o loop de LLM dos workers. O mesmo histórico persistido alimentará uma visão estruturada e uma projeção visual no harness, além das abas Sessions, Graph e Broadcast do painel. O fluxo interno atual continuará disponível para tasks existentes e para novas tasks que não escolham controle externo.
+Depois da conexão MCP, o harness verá o escopo autorizado, as skills e tools disponíveis, criará ou retomará uma task de controle externo, abrirá sessões de worker e enviará cada chamada de tool ao ARTEX. O ARTEX validará a chamada contra o catálogo da sessão, a autorização, o gate de alvo, as regras de comando, o orçamento e o sandbox; executará a tool; e registrará a decisão, o resultado e a evidência no grafo de exploração e no histórico de atividade. O harness receberá o resultado com um identificador estável da chamada e poderá decidir o próximo passo. Autenticação, seleção de modelo, inferência e conversa permanecem no harness; o ARTEX não copia nem armazena as credenciais de Codex ou Claude Code.
+
+Nesse modo, o ARTEX não executará seu planner nem o loop de LLM dos workers. O painel poderá acompanhar, pausar e enviar uma instrução para a sessão conectada; o harness ativo a processará com seu modelo e devolverá as chamadas pelo broker. Se não houver sessão conectada, o pedido ficará em espera sem fallback para um modelo interno. O mesmo histórico persistido alimentará uma visão estruturada e uma projeção visual no harness, além das abas Sessions, Graph e Broadcast do painel. O fluxo interno atual continuará disponível para tasks existentes e para novas tasks que não escolham controle externo.
+
+```mermaid
+flowchart LR
+    H["Codex ou Claude Code<br/>modelo, agente e subagentes"] -->|intent e chamada de tool| B["ARTEX<br/>broker, gates e workers de execução"]
+    B -->|resultado da chamada| H
+    B --> R["Atividade, evidências e grafos"]
+    R --> H
+    R --> P["Painel ARTEX"]
+    P -->|instrução para sessão conectada| H
+```
 
 ## User Stories
 
@@ -60,14 +72,30 @@ Nesse modo, o ARTEX não executará seu planner nem o loop de LLM dos workers. O
 44. Como operador, quero que uma task interna existente mantenha o planner e os workers atuais, para migrar para o modo externo apenas quando eu escolher.
 45. Como operador, quero instruções de configuração para Claude Code e Codex e um teste de conexão sem efeito no alvo, para instalar a integração com segurança.
 46. Como operador, quero ver o uso atribuído ao ARTEX separado do uso desconhecido do modelo externo, para não confundir custo medido com custo total.
+47. Como operador, quero selecionar no Codex ou Claude Code o modelo que conduzirá a task, para usar os modelos disponíveis na minha sessão do harness.
+48. Como agente principal, quero delegar um intent a um subagente ou sessão do mesmo harness, para que o worker raciocine com um modelo do harness antes de chamar as tools do ARTEX.
+49. Como operador, quero escolher no harness outro modelo para um worker quando fizer sentido, para ajustar capacidade e consumo sem criar um perfil de LLM no ARTEX.
+50. Como operador, quero que o ARTEX associe task, intent e worker aos identificadores de sessão do harness, para retomar o raciocínio correto após uma desconexão.
+51. Como operador, quero que a identidade do modelo apresentada no painel indique sua origem no harness, para não confundi-la com um modelo configurado ou executado pelo ARTEX.
+52. Como operador, quero verificar com uma inferência inofensiva que a sessão realmente acessa o modelo escolhido, para não tomar uma lista de modelos como prova de disponibilidade.
+53. Como operador, quero usar a autenticação do meu harness sem copiar suas credenciais para o ARTEX, para manter o acesso ao modelo sob o controle do cliente original.
+54. Como operador, quero enviar pelo painel uma instrução à sessão do harness que já está conectada, para orientar a task sem iniciar um segundo planner.
+55. Como operador, quero ver no painel a conexão, o modelo informado, a sessão e a fila de instruções, para distinguir trabalho ativo de espera por um harness desconectado.
+56. Como agente no harness, quero receber e reconhecer instruções pendentes do painel com identificadores estáveis, para retomá-las sem duplicar uma ação.
+57. Como operador, quero que uma task sem harness conectado permaneça em espera, para não transferir silenciosamente a inferência a um perfil interno do ARTEX.
+58. Como operador, quero que a integração indique se o acesso ao modelo usa uma assinatura, API ou outro provedor configurado no harness, para não inferir cobrança ou disponibilidade apenas pelo nome do modelo.
 
 ## Implementation Decisions
 
 - Persistir um modo de controle da task, `internal` ou `external`, independente do modo de task `goal` ou `coverage`. Tasks antigas e chamadas que omitem o campo permanecem em `internal`.
 - No modo `external`, o motor não inicia decomposição de goals, planner nem sessões de LLM para workers, inclusive depois de restart, resume ou seleção de task. O ARTEX mantém admissão, estado, workers como contextos de execução, gates, sandbox, orçamento, grafo e atividade.
+- Os perfis de LLM do ARTEX continuam a servir apenas ao modo interno. O modo externo não representa o acesso ao Codex ou Claude Code como um `LLMProfile` nem solicita a chave, o login, o cache de autenticação ou o token da assinatura do usuário.
+- A sessão de controle registra o tipo e a versão do harness, identificador da sessão de raciocínio, modelo informado, capacidades e estado de conexão. Cada intent pode ser associado a uma sessão ou subagente do harness e ao respectivo contexto de worker no ARTEX. O ARTEX trata o modelo informado como proveniência da sessão; uma lista de modelos não comprova direito de uso.
 - O harness é o único decisor de qual tool chamar e com quais argumentos em suas sessões externas. Cada chamada identifica task, intent, sessão de worker, tool, argumentos e chave de requisição. O ARTEX não fornece uma resposta de modelo que proponha a próxima chamada.
 - A identidade do controller externo é distinta das identidades de worker e operador. O painel registra cliente, sessão, conexões, delegações e chamadas sem atribuir ao ARTEX tokens do modelo externo que ele não recebeu.
 - O fluxo de entrada do harness admite conexão a uma instância existente. O bootstrap local verifica uma instância configurada e sua prontidão antes de iniciar ou reutilizar um processo; não toma posse de processos de outras tasks.
+- A entrada principal é uma sessão iniciada pelo operador no Codex ou Claude Code e conectada ao ARTEX por MCP. O painel pode enfileirar instruções para essa sessão ativa; o harness as retira, reconhece e processa com seu próprio modelo. O ARTEX não abre nem assume uma conversa interativa arbitrária do usuário. Sem sessão ativa, a fila espera e não há fallback para os perfis de LLM internos.
+- Uma integração futura que gerencie sessões de Codex a partir do painel pode usar o app-server documentado, mantendo identidade, modelo, thread e aprovações no lado local do harness. Integração embutida com login de assinatura do Claude Code depende das condições publicadas pela Anthropic; o fluxo inicial do Claude permanece em uma sessão iniciada pelo próprio usuário.
 - Em instalações que dependem de Colima, o preflight informa quando o backend não está pronto. O bootstrap do harness não inicia, compartilha nem para a VM automaticamente.
 - Uma task externa só é admitida para execução quando tem escopo declarado e postura explícita de segurança. A criação via MCP não infere autorização do texto livre; gate de alvo, Turbo, sandbox e egress são verificados e devolvidos no estado da task.
 - O catálogo por sessão deriva das tools e dos vínculos habilitados no ARTEX, com schemas efetivos, filtros de role e desbloqueio por skill. A primeira entrega pode expor um subconjunto curado; uma tool não exposta nunca é executável por nome alternativo.
@@ -84,10 +112,13 @@ Nesse modo, o ARTEX não executará seu planner nem o loop de LLM dos workers. O
 - O contrato MCP encapsula as mesmas operações de controle que a API autenticada oferece; o cliente não recebe acesso direto ao banco ou ao runner. Respostas e erros são limitados em tamanho, e redirects continuam recusados.
 - A documentação de configuração dos harnesses inclui a regra operacional de usar tools do ARTEX para ações voltadas ao alvo. O ARTEX só consegue aplicar seu gate às chamadas que chegam ao broker; Bash, rede e MCP nativos do Claude Code ou Codex permanecem fora da sua observabilidade e do seu controle.
 - Medidas de custo mostram o que o ARTEX executou e mediu. Uso e preço do modelo externo só aparecem se o harness informar telemetria verificável, com origem identificada.
+- O preflight apresenta a origem de autenticação informada pelo harness e oferece ao operador um teste de inferência sem efeito no alvo. Apenas um teste concluído permite afirmar que o modelo escolhido estava utilizável naquela sessão. A disponibilidade e a cobrança seguem a conta e as regras do provedor do harness, não o catálogo exibido pelo ARTEX.
 
 ## Testing Decisions
 
 - O teste principal atravessa a maior fronteira observável: um cliente MCP autenticado cria ou anexa uma task externa com escopo, delega um intent, abre uma sessão, lista tools, chama uma tool fake e lê o mesmo resultado pelo MCP/API e pelo histórico que alimenta o painel. A chamada fake permite provar execução sem fazer tráfego real.
+- O mesmo contrato é exercitado com uma instrução criada no painel: um harness fake conectado recebe e reconhece a instrução, escolhe a chamada, recebe o resultado do ARTEX e a atividade aparece com a mesma sessão, modelo informado e identificadores nas duas interfaces. Sem conexão, a instrução continua em espera e nenhum provedor interno recebe requisições.
+- Testes de retomada vinculam cada intent à sessão de raciocínio correta do harness e recusam eventos de uma sessão antiga. Um teste de preflight distingue catálogo de modelos, login aparente e inferência concluída sem tocar um alvo.
 - O teste verifica que nenhuma chamada ao provedor de LLM interno ocorre e que nem o planner nem o worker autônomo iniciam no modo externo, inclusive após reinício ou retomada da task.
 - Casos de tabela cobrem tool ausente, não vinculada, bloqueada por skill, schema inválido, intent de outra task, sessão expirada, task pausada e credencial de outra task. Todos devem negar antes de chamar a tool fake.
 - Testes do gate verificam que chamada pendente, negada, expirada ou sem controller não executa; uma chamada permitida executa uma vez no caminho normal; argumentos alterados passam novamente pela validação e pelo gate antes da execução.
@@ -102,6 +133,7 @@ Nesse modo, o ARTEX não executará seu planner nem o loop de LLM dos workers. O
 ## Out of Scope
 
 - Tornar o ARTEX um provedor de modelo ou uma implementação de Claude Code ou Codex. O loop decisor permanece no harness escolhido pelo operador.
+- Usar a assinatura do Codex ou Claude Code como uma API genérica, copiar seus tokens de login para o ARTEX ou afirmar que um modelo listado está disponível sem uma inferência concluída.
 - Interceptar ou auditar automaticamente as tools nativas dos harnesses externos. Seu uso para ações voltadas ao alvo requer configuração e disciplina operacional próprias.
 - Iniciar ou parar automaticamente a VM Colima.
 - Importar todas as skills, comandos e agentes do `agentic-recon` ou de outros repositórios sem revisão individual de conteúdo e permissões.
@@ -115,3 +147,4 @@ Nesse modo, o ARTEX não executará seu planner nem o loop de LLM dos workers. O
 - O `artex-mcp-server` atual oferece consulta e criação de tasks, mas não sessões de worker ou chamadas unitárias de tool. Seu token Bearer é uma credencial ampla de operador. A criação atual da task também tem defaults diferentes da postura restrita exigida aqui; o modo externo deve fixar e testar seus próprios valores.
 - A primeira fatia implementável deve comprovar o circuito de uma chamada com tool fake, gate e atividade compartilhada antes de ampliar o catálogo. Isso reduz o risco de abrir um caminho de execução que contorne os hooks atuais.
 - O ponto de teste confirmado para esta especificação é que o harness externo deve controlar cada chamada de tool do worker, e não somente delegar intents.
+- O requisito adicional confirmado é usar os modelos acessíveis ao harness do operador para o agente principal e seus workers externos. O [Codex app-server](https://learn.chatgpt.com/docs/app-server) documenta threads, eventos e aprovações para clientes; o [Claude Code em modo não interativo](https://code.claude.com/docs/en/headless) documenta sessões e saída estruturada. A [documentação do Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk/overview) restringe a oferta de login e limites de assinatura claude.ai por produtos de terceiros sem aprovação prévia. Esses contratos não tornam o acesso de uma assinatura intercambiável com uma chave de API do ARTEX.
