@@ -173,8 +173,11 @@ func (c *taskMCPClient) Tools(ctx context.Context) ([]actool.CoreTool, error) {
 					return actool.Result{}, err
 				}
 				var result actool.Result
-				if json.Unmarshal(out.Result, &result) != nil {
-					return actool.Errorf("invalid MCP result"), nil
+				if json.Unmarshal(out.Result, &result) != nil ||
+					(len(result.Content) == 0 && !result.IsError) {
+					// The tool may have completed before its receipt was lost or
+					// corrupted. The external broker must quarantine the call.
+					return actool.Result{}, fmt.Errorf("invalid MCP result")
 				}
 				result.Extra = nil // remote output never becomes a privileged host message
 				return result, nil

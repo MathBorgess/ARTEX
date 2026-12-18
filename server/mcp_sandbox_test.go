@@ -73,6 +73,43 @@ func (r *testTaskMCPRunner) MCP(ctx context.Context, id string, req sandbox.MCPR
 	return sandbox.MCPResponse{Result: b}, nil
 }
 
+func TestTaskMCPCallRejectsMissingResultReceipt(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		result  json.RawMessage
+		wantErr bool
+	}{
+		{name: "missing", wantErr: true},
+		{name: "null", result: json.RawMessage(`null`), wantErr: true},
+		{name: "empty object", result: json.RawMessage(`{}`), wantErr: true},
+		{name: "malformed", result: json.RawMessage(`{"Content":`), wantErr: true},
+		{name: "valid", result: json.RawMessage(`{"Content":[{"Type":"text","Text":"ok"}]}`)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &testTaskMCPRunner{}
+			r.respond = func(context.Context) (sandbox.MCPResponse, error) {
+				if r.requests[len(r.requests)-1].Method == "list" {
+					return sandbox.MCPResponse{Tools: []sandbox.MCPTool{{Name: "mcp__fixture__read", Schema: map[string]any{"type": "object"}}}}, nil
+				}
+				return sandbox.MCPResponse{Result: tc.result}, nil
+			}
+			ctx := agent.WithSandboxRunInfo(t.Context(), agent.SandboxRunInfo{TaskID: "17"})
+			client := &taskMCPClient{runner: r, taskID: "17", name: "fixture", timeout: 1000}
+			tools, err := client.Tools(ctx)
+			if err != nil || len(tools) != 1 {
+				t.Fatalf("tools=%v, error=%v", tools, err)
+			}
+			result, err := tools[0].Call(ctx, json.RawMessage(`{}`), nil)
+			if (err != nil) != tc.wantErr || len(r.requests) != 2 || r.requests[1].Method != "call" {
+				t.Fatalf("result=%+v error=%v requests=%+v", result, err, r.requests)
+			}
+			if !tc.wantErr && (result.IsError || result.Flatten() != "ok") {
+				t.Fatalf("valid result lost: %+v", result)
+			}
+		})
+	}
+}
+
 func TestTaskMCPPausesOnlyForRunnerOutages(t *testing.T) {
 	old := agent.CurrentSandboxExecutor()
 	t.Cleanup(func() { agent.SetSandboxExecutor(old) })
