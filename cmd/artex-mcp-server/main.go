@@ -2,7 +2,7 @@
 // Context Protocol (MCP) JSON-RPC 2.0 stdio transport so external MCP clients
 // and IDEs can inspect tasks, coverage, findings, and reports or launch tasks
 // and finding retests through ARTEX's authenticated HTTP API. A scoped
-// controller credential selects a separate, fixed external catalog.
+// credential or explicit operator bootstrap selects a separate, fixed external catalog.
 package main
 
 import (
@@ -73,46 +73,60 @@ func newAPIClient(rawURL, token string) (*apiClient, error) {
 }
 
 func (c *apiClient) do(ctx context.Context, method, path string, body any) (string, error) {
+	return c.doWithBearer(ctx, method, path, body, c.token)
+}
+
+// exchange keeps the bounded, unredacted response private. Credential issuance
+// must consume it before redaction and must never forward it to MCP.
+func (c *apiClient) exchange(ctx context.Context, method, path string, body any, bearer string) ([]byte, error) {
 	var r io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
 		if err != nil {
-			return "", fmt.Errorf("marshal request: %w", err)
+			return nil, fmt.Errorf("marshal request: %w", err)
 		}
 		r = bytes.NewReader(b)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, r)
 	if err != nil {
-		return "", errors.New(c.sanitizeErr(err.Error()))
+		return nil, errors.New(c.sanitizeErr(err.Error()))
 	}
 	req.Header.Set("Accept", "application/json")
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	if c.token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.token)
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("request failed: %s", c.sanitizeErr(err.Error()))
+		return nil, fmt.Errorf("request failed: %s", c.sanitizeErr(err.Error()))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
-		return "", fmt.Errorf("ARTEX server returned redirect HTTP %d (redirects are refused to protect credentials)", resp.StatusCode)
+		return nil, fmt.Errorf("ARTEX server returned redirect HTTP %d (redirects are refused to protect credentials)", resp.StatusCode)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		// Error pages may contain request headers or other secrets.
-		return "", fmt.Errorf("ARTEX API HTTP %d", resp.StatusCode)
+		return nil, fmt.Errorf("ARTEX API HTTP %d", resp.StatusCode)
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxHTTPBodyBytes+1))
 	if err != nil {
-		return "", fmt.Errorf("read response: %s", c.sanitizeErr(err.Error()))
+		return nil, fmt.Errorf("read response: %s", c.sanitizeErr(err.Error()))
 	}
 	if len(raw) > maxHTTPBodyBytes {
-		return "", errors.New("ARTEX response exceeds 512 KiB")
+		return nil, errors.New("ARTEX response exceeds 512 KiB")
 	}
 	if !json.Valid(raw) {
-		return "", errors.New("invalid ARTEX JSON response")
+		return nil, errors.New("invalid ARTEX JSON response")
+	}
+	return raw, nil
+}
+
+func (c *apiClient) doWithBearer(ctx context.Context, method, path string, body any, bearer string) (string, error) {
+	raw, err := c.exchange(ctx, method, path, body, bearer)
+	if err != nil {
+		return "", err
 	}
 	// Decode escaped strings before redacting. Preserve full-width IDs.
 	var data any
@@ -201,6 +215,7 @@ type mcpServer struct {
 	client   *apiClient
 	tools    []mcpTool
 	external map[string]operation
+	pairings *taskPairings
 }
 
 func newMCPServer(client *apiClient) *mcpServer {
@@ -569,6 +584,10 @@ func validRPCID(id json.RawMessage) bool {
 }
 
 func configuredServer() (*mcpServer, error) {
+	mode := os.Getenv("ARTEX_EXTERNAL_MODE")
+	if mode != "" && mode != "0" && mode != "1" {
+		return nil, errors.New("ARTEX_EXTERNAL_MODE must be 0 or 1")
+	}
 	token, external := os.LookupEnv("ARTEX_EXTERNAL_TOKEN")
 	if !external {
 		token = strings.TrimSpace(os.Getenv("ARTEX_TOKEN"))
@@ -582,6 +601,12 @@ func configuredServer() (*mcpServer, error) {
 	}
 	if external {
 		return newExternalServer(client), nil
+	}
+	if mode == "1" {
+		if client.token == "" {
+			return nil, errors.New("external bootstrap requires ARTEX_TOKEN from an operator password session")
+		}
+		return newBootstrapServer(client), nil
 	}
 	return newMCPServer(client), nil
 }

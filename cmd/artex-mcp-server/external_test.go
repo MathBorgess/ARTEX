@@ -79,6 +79,8 @@ func TestExternalInvalidRequestsNeverReachHTTP(t *testing.T) {
 	toolResult(t, s, "artex_external_preflight", `{"x":"`+strings.Repeat("a", 64<<10)+`"}`, true)
 	toolResult(t, s, "artex_external_preflight", "null", true)
 	toolResult(t, s, "artex_external_decide_approval", "{}", true)
+	toolResult(t, s, "artex_external_task_create", createArgs, true)
+	toolResult(t, s, "artex_external_task_transition", `{`+leaseFields+`,"action":"pause","reason":"review"}`, true)
 }
 
 func TestExternalResponseBoundaries(t *testing.T) {
@@ -196,7 +198,6 @@ func TestExternalCatalogAndPanelFlow(t *testing.T) {
 		name, args, method, path, body, response string
 	}{
 		{"preflight", "{}", "GET", "/api/health", "", `{"ready":true}`},
-		{"task_create", `{"target":"fixture.invalid","scope":["fixture.invalid"],"goal":"review"}`, "POST", "/api/external/tasks", `{"control_mode":"external","goal":"review","scope":["fixture.invalid"],"target":"fixture.invalid","target_gate":true,"turbo":false}`, `{"control_mode":"external","task_id":12}`},
 		{"controller_attach", `{"task_id":"12","harness":"fixture","session_id":"main","model":"test"}`, "POST", task + "/controllers", `{"harness":"fixture","model":"test","session_id":"main"}`, `{` + leaseBody + `}`},
 		{"task_state", `{` + leaseFields + `}`, "GET", task + "/state?" + query, "", `{"capacity":1,"target_gate":true,"turbo":false}`},
 		{"instructions_poll", `{` + leaseFields + `,"cursor":0,"limit":2}`, "GET", task + "/instructions?controller_id=7&cursor=0&lease_epoch=2&limit=2", "", `{"instructions":[{"instruction_id":5,"text":"review"}],"next_cursor":1}`},
@@ -221,7 +222,11 @@ func TestExternalCatalogAndPanelFlow(t *testing.T) {
 		}
 		want := steps[index]
 		index++
-		if r.Header.Get("Authorization") != "Bearer "+testToken || r.URL.RequestURI() != want.path || r.Method != want.method {
+		auth := "Bearer " + testToken
+		if want.name == "preflight" {
+			auth = ""
+		}
+		if r.Header.Get("Authorization") != auth || r.URL.RequestURI() != want.path || r.Method != want.method {
 			t.Errorf("%s: got %s %s or invalid auth, want %s %s", want.name, r.Method, r.URL.RequestURI(), want.method, want.path)
 		}
 		var body []byte
@@ -245,7 +250,7 @@ func TestExternalCatalogAndPanelFlow(t *testing.T) {
 	if err := json.Unmarshal(before, &catalog); err != nil {
 		t.Fatal(err)
 	}
-	names := strings.Fields("preflight task_create controller_attach controller_heartbeat controller_detach task_state task_transition intent_create intent_transition worker_open worker_close worker_tools call_submit call_status call_cancel instructions_poll instruction_ack activity visual_state")
+	names := strings.Fields("preflight controller_attach controller_heartbeat controller_detach task_state intent_create intent_transition worker_open worker_close worker_tools call_submit call_status call_cancel instructions_poll instruction_ack activity visual_state")
 	if len(catalog.Tools) != len(names) {
 		t.Fatalf("got %d tools", len(catalog.Tools))
 	}
@@ -310,8 +315,6 @@ func TestExternalMissingReceiptNoRetry(t *testing.T) {
 func TestExternalRejectInvalidFields(t *testing.T) {
 	s := newExternalServer(fakeClient(t, testToken, func(w http.ResponseWriter, r *http.Request) { t.Errorf("unexpected request %s", r.URL) }))
 	for _, tt := range []struct{ name, args string }{
-		{"task_create", `{"target":"x","scope":[],"goal":"x"}`},
-		{"task_create", `{"target":"x","scope":["x"],"goal":"x","turbo":true}`},
 		{"instructions_poll", `{` + leaseFields + `,"cursor":-1}`},
 		{"activity", `{` + leaseFields + `,"limit":101}`},
 		{"activity", `{` + leaseFields + `,"limit":1.1}`},
@@ -334,6 +337,7 @@ func TestExternalRejectInvalidFields(t *testing.T) {
 func TestExternalCredentialSelectsSeparateCatalog(t *testing.T) {
 	t.Setenv("ARTEX_URL", "https://artex.invalid")
 	t.Setenv("ARTEX_TOKEN", "operator")
+	t.Setenv("ARTEX_EXTERNAL_MODE", "1")
 	t.Setenv("ARTEX_EXTERNAL_TOKEN", testToken)
 	s, err := configuredServer()
 	if err != nil || s.external == nil || s.client.token != testToken {
@@ -349,7 +353,6 @@ func TestExternalLifecycleRoutes(t *testing.T) {
 	const base = "/api/external/tasks/12"
 	for _, tc := range []struct{ name, args, path, body string }{
 		{"controller_heartbeat", `{` + leaseFields + `}`, base + "/controllers/7/heartbeat", `{"lease_epoch":2}`},
-		{"task_transition", `{` + leaseFields + `,"action":"pause","reason":"review"}`, base + "/transition", `{"action":"pause","controller_id":7,"lease_epoch":2,"reason":"review"}`},
 		{"intent_transition", `{` + leaseFields + `,"intent_id":"3","action":"complete","reason":"review"}`, base + "/intents/3/transition", `{"action":"complete","controller_id":7,"lease_epoch":2,"reason":"review"}`},
 		{"worker_close", `{` + workerFields + `,"reason":"review"}`, base + "/workers/4/close", `{"controller_id":7,"intent_id":3,"lease_epoch":2,"reason":"review"}`},
 		{"call_cancel", `{` + workerFields + `,"call_id":"6","reason":"review"}`, base + "/workers/4/calls/6/cancel", `{"controller_id":7,"intent_id":3,"lease_epoch":2,"reason":"review"}`},

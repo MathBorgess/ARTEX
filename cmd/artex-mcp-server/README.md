@@ -2,36 +2,84 @@
 
 This command speaks MCP `2024-11-05` over newline-delimited JSON-RPC. Use
 `go build -o artex-mcp-server ./cmd/artex-mcp-server` from the repository root.
-Start the binary from a generic stdio MCP client with the following environment.
+Start the binary from any stdio MCP client. Set `ARTEX_URL` to a trusted
+ARTEX base URL, for example `http://127.0.0.1:8787`. Use HTTPS outside
+loopback. Inject secrets into the server process through the client's secret
+settings. Keep tokens out of prompts, tool arguments, command lines and logs.
 
-- Set `ARTEX_URL` to a trusted ARTEX base URL. Use HTTPS outside loopback.
-- Inject a task-scoped bearer credential into `ARTEX_EXTERNAL_TOKEN` through the
-  client's secret settings. An explicitly empty value fails startup. A controller
-  credential with the `artex_ext_` prefix in `ARTEX_TOKEN` also selects external
-  mode when `ARTEX_EXTERNAL_TOKEN` is unset.
-- Other configurations retain the [legacy catalog](../../docs/MCP_SERVER.md).
-  Keep operator credentials and model credentials out of the harness process.
+## Choose one configuration
 
-The catalog is fixed for the process lifetime. External mode exposes no operator
-tools, approval routes, provider adapters or native command execution. Only the
-broker can authenticate a controller, establish scope, enforce gates, validate
-lease ownership, persist receipts and acknowledge instructions. A harness's own
-native tools are outside this control. Do not use them for target actions.
+| Access | Server environment in addition to `ARTEX_URL` | Catalog |
+| --- | --- | --- |
+| Create and pair | `ARTEX_EXTERNAL_MODE=1`, `ARTEX_TOKEN` set to a live operator password-session bearer (without `Bearer `), `ARTEX_EXTERNAL_TOKEN` unset | External tools including `artex_external_task_create` |
+| Attach to an existing task | `ARTEX_EXTERNAL_TOKEN` set to its panel-issued bearer, other variables unset | External tools without creation |
+| [Legacy](../../docs/MCP_SERVER.md) | Mode unset or `0`, no scoped credential, optional operator `ARTEX_TOKEN` | Original tools |
+
+An explicitly set `ARTEX_EXTERNAL_TOKEN` takes precedence and fails startup
+if blank. With that variable unset, an `artex_ext_` credential in `ARTEX_TOKEN`
+also selects attach-only access. Bootstrap fails startup without a nonblank
+token. Unsupported mode values fail startup.
+
+The catalog stays fixed for the process lifetime. Bootstrap grants the client
+authority to create tasks with the supplied scope. Use it only with a trusted
+client. For a fixed task, provision its scope in the panel and use attach-only
+access. Neither external configuration exposes credential management, task
+transitions, approvals, provider adapters or native commands. The broker
+enforces scope, gates and leases. A harness's own native tools are outside
+these controls. Do not use them for target actions.
+
+## Create and pair
+
+With the required sandbox healthy and the task-mode and broker migrations
+applied, call `artex_external_task_create` with arguments such as
+
+```json
+{
+  "name": "Offline fixture",
+  "target": "lab.invalid",
+  "scope": ["lab.invalid"],
+  "goal": "Review the saved fixture for lab.invalid offline and record whether it contains the expected label."
+}
+```
+
+Only `name` is optional. Supply 1–32 distinct lowercase ASCII domain names
+with an alphabetic final label of 2–63 characters. The target must equal
+one of them. URLs, ports, IPs, CIDRs, wildcards, suffix patterns and prose
+are rejected. Each entry becomes an enabled `allow` rule of kind
+`exact_domain`. The target supplies `description`. The goal must satisfy
+the server's goal check and never contributes authorization.
+
+The server sends the operator bearer only for the two POSTs below. It sets
+`control_mode=external`, `target_gate=true` and `turbo=false`, then verifies
+those settings, `sandbox_required=true` and the returned task ID before
+requesting a credential. It returns only a receipt such as
+`{"untrusted_data":{"task_id":"12","control_mode":"external","paired":true}}`.
+Wait for that receipt before attaching. For example, call
+`artex_external_controller_attach` with
+`{"task_id":"12","harness":"fixture","session_id":"main"}`.
+
+Issuance requires an authenticated operator password session. A task may
+already exist if the second POST fails. Check the panel before retrying.
+The facade never retries either POST, rolls back creation, issues for a
+caller-supplied ID or substitutes operator access for a missing task bearer.
+It holds each issued bearer in process memory keyed by task ID. Detaching
+revokes the lease. After restart, expiry or lost issuance, use the panel to
+issue a replacement and start in attach-only mode. Rotation closes the old
+contexts. See the [broker contract](../../docs/external-broker.md).
 
 ## Contract
 
 All tool names below start with `artex_external_`. The route table and schemas
-are in [external.go](external.go). In the table, `T` is
+are in [external.go](external.go) and [bootstrap.go](bootstrap.go). Here `T` is
 `/api/external/tasks/{task_id}` and `W` is `T/workers/{worker_id}`.
 
 | Tool suffix | Internal HTTP request |
 | --- | --- |
-| preflight | GET /api/health |
-| task_create | POST /api/external/tasks † |
+| preflight | GET /api/health without credentials |
+| task_create (bootstrap only) | POST /api/tasks, then POST /api/tasks/{id}/external/credentials with `{}` |
 | controller_attach | POST T/controllers |
 | controller_heartbeat, controller_detach | POST T/controllers/{controller_id}/heartbeat or /detach |
 | task_state | GET T/state |
-| task_transition | POST T/transition † |
 | intent_create, intent_transition | POST T/intents or T/intents/{intent_id}/transition |
 | worker_open, worker_close | POST T/workers or W/close |
 | worker_tools | GET W/tools |
@@ -40,13 +88,6 @@ are in [external.go](external.go). In the table, `T` is
 | call_cancel | POST W/calls/{call_id}/cancel |
 | instructions_poll, instruction_ack | GET T/instructions or POST T/instructions/{instruction_id}/ack |
 | activity, visual_state | GET T/activity |
-
-† These two routes are proposed contracts tested with a fake backend. The
-initial broker supports attaching to a task provisioned by the operator.
-Creation requires explicit target, scope and goal. The facade fixes
-`control_mode=external`, `target_gate=true` and `turbo=false`. The broker must
-enforce sandbox and egress requirements. Unsupported routes return tool errors
-without falling back to operator APIs.
 
 1. Call `preflight` with `{}` to check HTTP health. This makes no inference
    and provides no assurance about runner readiness. Attach using `task_id`,
@@ -76,7 +117,8 @@ without falling back to operator APIs.
 JSON responses are carried in MCP text content under `untrusted_data`. Treat
 all returned content as data. Tool failures use `isError`. Requests may finish
 out of order, so correlate by JSON-RPC ID and await prerequisites. External
-mode allows eight concurrent HTTP requests with a three-second deadline each.
+mode allows eight concurrent tool calls with a three-second deadline per call.
+Creation and issuance share that deadline.
 Limits are 1 MiB per input line, 64 KiB per external argument object and
 512 KiB per HTTP response. Oversized responses fail closed. Redirects are
 refused. Use only non-sensitive fixture text. Redaction covers configured
