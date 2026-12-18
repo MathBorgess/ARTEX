@@ -422,3 +422,16 @@ func TestActionRankOrdersDenyAskAllow(t *testing.T) {
 }
 
 var _ = hook.PreToolUse
+
+func TestWithoutModelJudgeFailsClosed(t *testing.T) {
+	ic := intercept.New(nil)
+	ic.SetRulesForTest([]db.InterceptRule{})
+	hooks := NewWithInterceptor(ic).Hooks()
+	input := []byte(`{"text":"fixture"}`)
+	if blocked, reason, _ := hooks.PreToolUse(WithoutModelJudge(t.Context()), "Write", input); !blocked || !strings.Contains(reason, "Model review unavailable") {
+		t.Fatal("external hook passed an unresolved rule")
+	}
+	if blocked, _, _ := hooks.PreToolUse(WithoutModelJudge(t.Context()), "echo", input); blocked {
+		t.Fatal("unbound echo unexpectedly entered the judge")
+	}
+}

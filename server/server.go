@@ -877,6 +877,7 @@ func (s *Server) chatAgentRef() *agent.ChatAgent {
 // apiRoutes builds the /api/ mux with every API route and its permission.
 func (s *Server) apiRoutes() *apiMux {
 	mux := newAPIMux()
+	s.registerExternalRoutes(mux)
 	s.registerSideRoutes(mux)
 	s.registerSharedBrowserRoutes(mux)
 
@@ -1247,7 +1248,7 @@ func (s *Server) handlerFor(mux *apiMux) http.Handler {
 	// everything else is served by the embedded frontend (public — auth is
 	// enforced client-side and on the API). With the
 	// no-embed build the webui handler just 404s (run `next dev` separately).
-	securedAPI := cors(s.requireAuth(s.requirePerm(mux)))
+	securedAPI := cors(s.routeAuth(mux))
 	api := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Posture is a live security snapshot. Set no-store before auth so counts
 		// and 401/503 responses cannot be reused from a browser or proxy cache.

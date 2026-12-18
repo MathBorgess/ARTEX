@@ -1,8 +1,6 @@
 // Package perm lists the permissions an API route can require.
 //
-// Every route is registered with one of them (Server.handle). For now there
-// are only two: Public routes answer without a session, Authenticated routes
-// need a valid session. Finer permissions come with user accounts and roles.
+// Operator sessions and task-scoped controller credentials are disjoint.
 package perm
 
 // Perm is the permission a route needs. The zero value means "not set", and
@@ -14,6 +12,8 @@ const (
 	Public Perm = iota + 1
 	// Authenticated routes need a valid session.
 	Authenticated
+	// Controller routes must validate the lease in the broker transaction.
+	Controller
 )
 
 func (p Perm) String() string {
@@ -22,6 +22,8 @@ func (p Perm) String() string {
 		return "public"
 	case Authenticated:
 		return "authenticated"
+	case Controller:
+		return "controller"
 	}
 	return "none"
 }
