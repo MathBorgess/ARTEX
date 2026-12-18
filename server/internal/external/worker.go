@@ -7,6 +7,7 @@ import (
 	"errors"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/guard"
@@ -20,6 +21,19 @@ import (
 // Norma generally accepts pre-hook rewrites. A new external proposal always
 // needs its own key and approval, even when the rewrite would be in scope.
 type exactHooks struct{ harness.HookRunner }
+
+type uncertainTool struct {
+	actool.CoreTool
+	failed *atomic.Bool
+}
+
+func (t uncertainTool) Call(ctx context.Context, input json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
+	result, err := t.CoreTool.Call(ctx, input, tc)
+	if err != nil {
+		t.failed.Store(true)
+	}
+	return result, err
+}
 
 func (h exactHooks) PreToolUse(ctx context.Context, name string, input []byte) (bool, string, []byte) {
 	blocked, _, edit := h.HookRunner.PreToolUse(ctx, name, input)
@@ -44,11 +58,15 @@ func (b *Broker) runWorker(ctx context.Context, id int64, c call, input []byte, 
 	}
 	tool := w.resolve(id, c.Target, c.Tool)
 	isNative := !isMCP && tool == nil
+	var uncertain atomic.Bool
 	if isMCP {
 		var cleanup func()
 		tool, cleanup = w.mcpTool(ctx, c.Tool)
 		if cleanup != nil {
 			defer cleanup()
+		}
+		if tool != nil {
+			tool = uncertainTool{tool, &uncertain}
 		}
 	}
 	if isNative {
@@ -162,6 +180,9 @@ func (b *Broker) runWorker(ctx context.Context, id int64, c call, input []byte, 
 		return "", denied
 	}
 	if result.IsError || len(result.Content) != 1 || result.Content[0].Type != llm.BlockText {
+		if uncertain.Load() {
+			return "", unknown
+		}
 		return "", failed
 	}
 	return result.Content[0].Text, succeeded

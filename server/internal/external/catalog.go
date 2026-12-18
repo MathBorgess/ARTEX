@@ -16,9 +16,11 @@ import (
 )
 
 const (
-	knowledge  = "knowledge_lookup"
-	leases     = "lease_status"
-	maxMatches = 5
+	knowledge       = "knowledge_lookup"
+	leases          = "lease_status"
+	maxMatches      = 5
+	maxCatalogTools = 32
+	maxCatalogBytes = 32 << 10
 )
 
 var externalNativeNames = map[string]bool{
@@ -287,6 +289,23 @@ func (w *Worker) nativeTool(ctx context.Context, intentID int64, name string) (a
 
 func (b *Broker) catalog(ctx context.Context, id int64, intentID int64, target string) []toolSpec {
 	out := []toolSpec{}
+	add := func(s toolSpec) {
+		if len(out) >= maxCatalogTools {
+			return
+		}
+		encoded, err := json.Marshal(s)
+		if err != nil || len(encoded) > 8<<10 {
+			return
+		}
+		size := len(encoded)
+		for _, present := range out {
+			raw, _ := json.Marshal(present)
+			size += len(raw)
+		}
+		if size <= maxCatalogBytes {
+			out = append(out, s)
+		}
+	}
 	var w *Worker
 	if b.LoadWorker != nil {
 		w = b.LoadWorker(ctx, id, target)
@@ -295,11 +314,11 @@ func (b *Broker) catalog(ctx context.Context, id int64, intentID int64, target s
 		}
 	}
 	if b.gate != nil && (w == nil || !w.Scope.Interceptor.IsToolEnabled(probe)) {
-		out = append(out, spec(probe, target))
+		add(spec(probe, target))
 	}
 	for _, name := range []string{leases, knowledge} {
 		if w.resolve(id, target, name) != nil {
-			out = append(out, spec(name, target))
+			add(spec(name, target))
 		}
 	}
 	if w != nil && w.MCPTools != nil {
@@ -311,7 +330,7 @@ func (b *Broker) catalog(ctx context.Context, id int64, intentID int64, target s
 			for _, t := range tools {
 				if t != nil && strings.HasPrefix(t.Name(), "mcp__") && len(t.Name()) <= 128 &&
 					!w.Scope.Interceptor.IsToolEnabled(t.Name()) {
-					out = append(out, toolSpec{Name: t.Name(), Description: t.Description(), Schema: t.InputSchema()})
+					add(toolSpec{Name: t.Name(), Description: t.Description(), Schema: t.InputSchema()})
 				}
 			}
 		}
@@ -324,7 +343,7 @@ func (b *Broker) catalog(ctx context.Context, id int64, intentID int64, target s
 		if err == nil {
 			for _, t := range tools {
 				if t != nil && !w.Scope.Interceptor.IsToolEnabled(t.Name()) {
-					out = append(out, toolSpec{Name: t.Name(), Description: t.Description(), Schema: t.InputSchema()})
+					add(toolSpec{Name: t.Name(), Description: t.Description(), Schema: t.InputSchema()})
 				}
 			}
 		}

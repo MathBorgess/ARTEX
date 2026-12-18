@@ -168,7 +168,9 @@ func (c *taskMCPClient) Tools(ctx context.Context) ([]actool.CoreTool, error) {
 			Run: func(ctx context.Context, input json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
 				out, err := c.request(ctx, sandbox.MCPRequest{Method: "call", Name: d.Name, Input: input})
 				if err != nil {
-					return actool.Errorf(err.Error()), nil
+					// A runner transport error may follow an external effect. Preserve
+					// that distinction for the external broker's unknown receipt.
+					return actool.Result{}, err
 				}
 				var result actool.Result
 				if json.Unmarshal(out.Result, &result) != nil {

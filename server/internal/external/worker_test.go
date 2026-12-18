@@ -25,6 +25,7 @@ func TestExternalMCPRequiresApprovalAndRechecksBinding(t *testing.T) {
 	var calls atomic.Int32
 	var visible atomic.Bool
 	var drift atomic.Bool
+	var transportLost atomic.Bool
 	visible.Store(true)
 	w.MCPTools = func(context.Context) ([]actool.CoreTool, func(), error) {
 		if !visible.Load() {
@@ -42,6 +43,9 @@ func TestExternalMCPRequiresApprovalAndRechecksBinding(t *testing.T) {
 			},
 			Run: func(_ context.Context, input json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
 				calls.Add(1)
+				if transportLost.Load() {
+					return actool.Result{}, errors.New("receipt lost")
+				}
 				return actool.Text(string(input)), nil
 			},
 		})}, func() {}, nil
@@ -91,6 +95,43 @@ func TestExternalMCPRequiresApprovalAndRechecksBinding(t *testing.T) {
 	}
 	if calls.Load() != 1 || field[string](t, result, "status") != denied {
 		t.Fatal("schema drift dispatched MCP")
+	}
+	drift.Store(false)
+	transportLost.Store(true)
+	payload = strings.Replace(payload, `"request_key":"third"`, `"request_key":"fourth"`, 1)
+	id = field[int64](t, f.post(202, f.work+"/calls", payload), "call_id")
+	f.req(202, "operator", "POST", decision(id), approve)
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); {
+		result = f.req(200, f.token, "GET", api+f.work+"/calls/status?"+f.query+fmt.Sprintf("&intent_id=%d&call_id=%d", f.intent, id), "")
+		if field[string](t, result, "status") == unknown {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if calls.Load() != 2 || field[string](t, result, "status") != unknown {
+		t.Fatalf("lost receipt not quarantined: %s", result)
+	}
+}
+
+func TestExternalMCPCatalogBounded(t *testing.T) {
+	f, w, _ := setupWorker(t)
+	w.MCPTools = func(context.Context) ([]actool.CoreTool, func(), error) {
+		var tools []actool.CoreTool
+		for i := range 40 {
+			name := fmt.Sprintf("mcp__fixture__tool_%02d", i)
+			desc := "small"
+			if i == 0 {
+				desc = strings.Repeat("x", 9<<10)
+			}
+			tools = append(tools, actool.Build(actool.Spec{Name: name, Description: desc, Schema: map[string]any{"type": "object"}}))
+		}
+		return tools, nil, nil
+	}
+	tools := f.tools()
+	raw, _ := json.Marshal(tools)
+	if len(tools) > maxCatalogTools || len(raw) > maxCatalogBytes+len(tools) ||
+		strings.Contains(string(raw), "mcp__fixture__tool_00") {
+		t.Fatalf("unbounded catalog: %d tools, %d bytes", len(tools), len(raw))
 	}
 }
 
