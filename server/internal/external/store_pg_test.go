@@ -80,7 +80,7 @@ func TestExternalStartRechecksTaskAndGlobalBlocks(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		err = lockDenyRules(t.Context(), tx, row.ID, target)
+		err = lockPolicyForStart(t.Context(), tx, row.ID, target)
 		if !errors.Is(err, want) {
 			t.Fatalf("block check = %v, want %v", err, want)
 		}
@@ -112,7 +112,7 @@ VALUES($1,true,'block','exact_domain',$2) RETURNING id`, row.ID, target).Scan(&b
 	}
 	finished := make(chan error, 1)
 	go func() {
-		finished <- lockDenyRules(t.Context(), reader, row.ID, target)
+		finished <- lockPolicyForStart(t.Context(), reader, row.ID, target)
 	}()
 	select {
 	case err := <-finished:
@@ -134,6 +134,53 @@ VALUES($1,true,'block','exact_domain',$2) RETURNING id`, row.ID, target).Scan(&b
 		t.Fatal(err)
 	}
 	if _, err := pg.Exec(`DELETE FROM task_intercept_rules WHERE id=$1`, blockID); err != nil {
+		t.Fatal(err)
+	}
+	// Editing an existing allow row must not invert the lock order with a
+	// broker that already read its initial scope snapshot.
+	var allowID int64
+	if err := pg.QueryRow(`SELECT id FROM task_intercept_rules WHERE task_id=$1 AND action='allow'`, row.ID).Scan(&allowID); err != nil {
+		t.Fatal(err)
+	}
+	reader, err = pg.DB.BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Rollback()
+	if err := reader.QueryRowContext(t.Context(), `SELECT id FROM tasks WHERE id=$1 FOR NO KEY UPDATE`, row.ID).Scan(&lockedID); err != nil {
+		t.Fatal(err)
+	}
+	var initial string
+	if err := reader.QueryRowContext(t.Context(), `SELECT pattern FROM task_intercept_rules WHERE id=$1`, allowID).Scan(&initial); err != nil || initial != target {
+		t.Fatalf("initial grant: %q, %v", initial, err)
+	}
+	writer, err = pg.DB.BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Rollback()
+	if _, err := writer.ExecContext(t.Context(), `UPDATE task_intercept_rules SET action='block' WHERE id=$1`, allowID); err != nil {
+		t.Fatal(err)
+	}
+	finished = make(chan error, 1)
+	go func() { finished <- lockPolicyForStart(t.Context(), reader, row.ID, target) }()
+	select {
+	case err := <-finished:
+		t.Fatalf("start bypassed an uncommitted grant revocation: %v", err)
+	case <-time.After(25 * time.Millisecond):
+	}
+	if err := writer.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-finished:
+		if !errors.Is(err, errForbidden) {
+			t.Fatalf("start after grant revocation = %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("start remained blocked after grant revocation")
+	}
+	if err := reader.Rollback(); err != nil {
 		t.Fatal(err)
 	}
 }

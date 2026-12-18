@@ -57,9 +57,8 @@ func (p postgres) update(ctx context.Context, id int64, fn func(task, *ledger) e
 	rows, err := tx.QueryContext(ctx, `WITH local_grants AS (
    SELECT pattern AS value FROM task_intercept_rules
     WHERE task_id=$1 AND enabled AND action='allow' AND kind IN ('exact_domain','exact_ip','cidr','domain_suffix')
-    FOR SHARE
  ), frozen_grants AS (
-   SELECT value FROM task_scope_egress WHERE task_id=$1 FOR SHARE
+   SELECT value FROM task_scope_egress WHERE task_id=$1
  ) SELECT value FROM (
    SELECT value FROM local_grants UNION SELECT value FROM frozen_grants
  ) grants ORDER BY value LIMIT 129`, id)
@@ -138,7 +137,7 @@ func (p postgres) update(ctx context.Context, id int64, fn func(task, *ledger) e
 			if c == nil {
 				return errForbidden
 			}
-			if err := lockDenyRules(ctx, tx, id, c.Target); err != nil {
+			if err := lockPolicyForStart(ctx, tx, id, c.Target); err != nil {
 				return err
 			}
 		}
@@ -186,12 +185,26 @@ func (p postgres) update(ctx context.Context, id int64, fn func(task, *ledger) e
 	return tx.Commit()
 }
 
-func lockDenyRules(ctx context.Context, tx *sql.Tx, taskID int64, target string) error {
+func lockPolicyForStart(ctx context.Context, tx *sql.Tx, taskID int64, target string) error {
 	if target == "" {
 		return errForbidden
 	}
-	if _, err := tx.ExecContext(ctx, `LOCK TABLE task_intercept_rules, asset_intercept_rules IN SHARE MODE`); err != nil {
+	if _, err := tx.ExecContext(ctx, `LOCK TABLE task_intercept_rules, asset_intercept_rules, task_scope_egress IN SHARE MODE`); err != nil {
 		return err
+	}
+	// The earlier state snapshot is advisory: a grant can change before the
+	// final table lock. Re-read the exact approved root under that lock.
+	var allowed bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (
+ SELECT 1 FROM task_intercept_rules WHERE task_id=$1 AND enabled AND action='allow'
+   AND kind IN ('exact_domain','exact_ip','cidr','domain_suffix') AND pattern=$2
+ UNION ALL
+ SELECT 1 FROM task_scope_egress WHERE task_id=$1 AND value=$2
+ )`, taskID, target).Scan(&allowed); err != nil {
+		return err
+	}
+	if !allowed {
+		return errForbidden
 	}
 	rows, err := tx.QueryContext(ctx, `
 SELECT kind, pattern FROM task_intercept_rules
