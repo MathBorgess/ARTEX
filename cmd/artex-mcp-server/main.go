@@ -1,7 +1,8 @@
 // Command artex-mcp-server exposes a running ARTEX instance over the Model
 // Context Protocol (MCP) JSON-RPC 2.0 stdio transport so external MCP clients
 // and IDEs can inspect tasks, coverage, findings, and reports or launch tasks
-// and finding retests through ARTEX's authenticated HTTP API.
+// and finding retests through ARTEX's authenticated HTTP API. A scoped
+// controller credential selects a separate, fixed external catalog.
 package main
 
 import (
@@ -15,8 +16,10 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Autumn-27/artex/config"
@@ -44,7 +47,7 @@ func newAPIClient(rawURL, token string) (*apiClient, error) {
 	}
 	u, err := url.Parse(rawURL)
 	if err != nil {
-		return nil, fmt.Errorf("invalid ARTEX_URL: %w", err)
+		return nil, errors.New("invalid ARTEX_URL")
 	}
 	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return nil, errors.New("ARTEX_URL must be an http:// or https:// URL with a host")
@@ -52,7 +55,10 @@ func newAPIClient(rawURL, token string) (*apiClient, error) {
 	if u.User != nil {
 		return nil, errors.New("ARTEX_URL must not embed credentials; pass ARTEX_TOKEN instead")
 	}
-	base := strings.TrimRight(u.Scheme+"://"+u.Host+u.Path, "/")
+	if u.RawQuery != "" || u.Fragment != "" || u.ForceQuery {
+		return nil, errors.New("ARTEX_URL must not contain a query or fragment")
+	}
+	base := strings.TrimRight(u.Scheme+"://"+u.Host+u.EscapedPath(), "/")
 	return &apiClient{
 		baseURL: base,
 		token:   strings.TrimSpace(token),
@@ -77,7 +83,7 @@ func (c *apiClient) do(ctx context.Context, method, path string, body any) (stri
 	}
 	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, r)
 	if err != nil {
-		return "", errors.New(config.Redact(err.Error()))
+		return "", errors.New(c.sanitizeErr(err.Error()))
 	}
 	req.Header.Set("Accept", "application/json")
 	if body != nil {
@@ -91,38 +97,73 @@ func (c *apiClient) do(ctx context.Context, method, path string, body any) (stri
 		return "", fmt.Errorf("request failed: %s", c.sanitizeErr(err.Error()))
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxHTTPBodyBytes+1))
-	if err != nil {
-		return "", fmt.Errorf("read response: %s", c.sanitizeErr(err.Error()))
-	}
-	truncated := false
-	if len(raw) > maxHTTPBodyBytes {
-		raw = raw[:maxHTTPBodyBytes]
-		truncated = true
-	}
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 		return "", fmt.Errorf("ARTEX server returned redirect HTTP %d (redirects are refused to protect credentials)", resp.StatusCode)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		snippet := strings.TrimSpace(c.sanitizeErr(string(raw)))
-		if len(snippet) > 512 {
-			snippet = snippet[:512] + "..."
-		}
-		return "", fmt.Errorf("ARTEX API HTTP %d: %s", resp.StatusCode, snippet)
+		// Error pages may contain request headers or other secrets.
+		return "", fmt.Errorf("ARTEX API HTTP %d", resp.StatusCode)
 	}
-	out := string(raw)
-	if truncated {
-		out += "\n[response truncated at 512 KiB]"
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxHTTPBodyBytes+1))
+	if err != nil {
+		return "", fmt.Errorf("read response: %s", c.sanitizeErr(err.Error()))
 	}
-	return out, nil
+	if len(raw) > maxHTTPBodyBytes {
+		return "", errors.New("ARTEX response exceeds 512 KiB")
+	}
+	if !json.Valid(raw) {
+		return "", errors.New("invalid ARTEX JSON response")
+	}
+	// Decode escaped strings before redacting. Preserve full-width IDs.
+	var data any
+	d := json.NewDecoder(bytes.NewReader(raw))
+	d.UseNumber()
+	if err := d.Decode(&data); err != nil {
+		return "", errors.New("invalid ARTEX JSON response")
+	}
+	out, err := json.Marshal(c.redact(data))
+	if err != nil || len(out) > maxHTTPBodyBytes {
+		return "", errors.New("cannot safely encode ARTEX response within 512 KiB")
+	}
+	return string(out), nil
 }
 
-func (c *apiClient) sanitizeErr(s string) string {
-	s = config.Redact(s)
+var bearerPattern = regexp.MustCompile(`(?i)\bbearer[ \t]+[a-z0-9._~+/=-]+`)
+var externalTokenPattern = regexp.MustCompile(`(?i)artex_ext_[a-z0-9._~+/=-]+`)
+
+func (c *apiClient) redactText(s string) string {
 	if c.token != "" {
 		s = strings.ReplaceAll(s, c.token, "[REDACTED]")
 	}
-	return s
+	s = bearerPattern.ReplaceAllString(s, "Bearer [REDACTED]")
+	return externalTokenPattern.ReplaceAllString(s, "[REDACTED]")
+}
+
+func (c *apiClient) redact(v any) any {
+	switch x := v.(type) {
+	case string:
+		return c.redactText(x)
+	case []any:
+		for i := range x {
+			x[i] = c.redact(x[i])
+		}
+	case map[string]any:
+		for k, val := range x {
+			key := strings.ToLower(k)
+			if c.redactText(k) != k {
+				delete(x, k)
+			} else if key == "authorization" || key == "token" || strings.HasSuffix(key, "_token") || key == "api_key" || key == "password" {
+				x[k] = "[REDACTED]"
+			} else {
+				x[k] = c.redact(val)
+			}
+		}
+	}
+	return v
+}
+
+func (c *apiClient) sanitizeErr(s string) string {
+	return config.Redact(c.redactText(s))
 }
 
 type rpcRequest struct {
@@ -157,8 +198,9 @@ type mcpTool struct {
 }
 
 type mcpServer struct {
-	client *apiClient
-	tools  []mcpTool
+	client   *apiClient
+	tools    []mcpTool
+	external map[string]operation
 }
 
 func newMCPServer(client *apiClient) *mcpServer {
@@ -253,17 +295,19 @@ func newMCPServer(client *apiClient) *mcpServer {
 }
 
 func validateNumericID(raw, label string) (string, error) {
-	s := strings.TrimSpace(raw)
-	n, err := strconv.ParseInt(s, 10, 64)
-	if err != nil || n <= 0 {
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || n <= 0 || strconv.FormatInt(n, 10) != raw {
 		return "", fmt.Errorf("invalid %s: must be a positive integer", label)
 	}
-	return strconv.FormatInt(n, 10), nil
+	return raw, nil
 }
 
 func (s *mcpServer) callTool(ctx context.Context, name string, rawArgs json.RawMessage) (string, error) {
 	if len(bytes.TrimSpace(rawArgs)) == 0 {
 		rawArgs = json.RawMessage(`{}`)
+	}
+	if s.external != nil {
+		return s.callExternal(ctx, name, rawArgs)
 	}
 	switch name {
 	case "artex_health":
@@ -398,17 +442,16 @@ func (s *mcpServer) callTool(ctx context.Context, name string, rawArgs json.RawM
 		}
 		return s.client.do(ctx, http.MethodPost, "/api/exploration/findings/"+id+"/retests", body)
 	default:
-		return "", fmt.Errorf("unknown tool: %s", name)
+		return "", errors.New("unknown tool")
 	}
 }
 
 func (s *mcpServer) handleRequest(ctx context.Context, req rpcRequest) *rpcResponse {
-	// Notifications have no id and receive no response.
-	isNotification := len(bytes.TrimSpace(req.ID)) == 0
+	// Notifications must never dispatch a tool without a response channel.
+	if len(req.ID) == 0 {
+		return nil
+	}
 	reply := func(result any, rpcErr *rpcError) *rpcResponse {
-		if isNotification {
-			return nil
-		}
 		return &rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: result, Error: rpcErr}
 	}
 
@@ -441,7 +484,7 @@ func (s *mcpServer) handleRequest(ctx context.Context, req rpcRequest) *rpcRespo
 		text, err := s.callTool(ctx, p.Name, p.Arguments)
 		if err != nil {
 			return reply(map[string]any{
-				"content": []map[string]any{{"type": "text", "text": err.Error()}},
+				"content": []map[string]any{{"type": "text", "text": s.client.redactText(err.Error())}},
 				"isError": true,
 			}, nil)
 		}
@@ -449,7 +492,7 @@ func (s *mcpServer) handleRequest(ctx context.Context, req rpcRequest) *rpcRespo
 			"content": []map[string]any{{"type": "text", "text": text}},
 		}, nil)
 	default:
-		return reply(nil, &rpcError{Code: -32601, Message: "method not found: " + req.Method})
+		return reply(nil, &rpcError{Code: -32601, Message: "method not found"})
 	}
 }
 
@@ -457,40 +500,100 @@ func (s *mcpServer) serve(ctx context.Context, in io.Reader, out io.Writer) erro
 	scanner := bufio.NewScanner(in)
 	scanner.Buffer(make([]byte, 64*1024), maxRPCRequest)
 	enc := json.NewEncoder(out)
-	for scanner.Scan() {
+	// The external broker only accepts work or returns snapshots. Bound even
+	// those short requests so a slow HTTP peer cannot starve ping or tools/list.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var mu sync.Mutex
+	var writeErr error
+	write := func(resp *rpcResponse) {
+		if resp == nil {
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if writeErr == nil {
+			writeErr = enc.Encode(resp)
+			if writeErr != nil {
+				cancel()
+			}
+		}
+	}
+	var pending sync.WaitGroup
+	slots := make(chan struct{}, 8)
+	for ctx.Err() == nil && scanner.Scan() {
 		line := bytes.TrimSpace(scanner.Bytes())
 		if len(line) == 0 {
 			continue
 		}
 		var req rpcRequest
 		if err := json.Unmarshal(line, &req); err != nil {
-			if writeErr := enc.Encode(rpcResponse{
-				JSONRPC: "2.0",
-				ID:      json.RawMessage("null"),
-				Error:   &rpcError{Code: -32700, Message: "parse error"},
-			}); writeErr != nil {
-				return writeErr
-			}
+			write(&rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{-32700, "parse error"}})
 			continue
 		}
-		if resp := s.handleRequest(ctx, req); resp != nil {
-			if writeErr := enc.Encode(resp); writeErr != nil {
-				return writeErr
-			}
+		if req.JSONRPC != "2.0" || req.Method == "" || !validRPCID(req.ID) {
+			write(&rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{-32600, "invalid request"}})
+			continue
 		}
+		if s.external == nil || req.Method != "tools/call" || len(req.ID) == 0 {
+			write(s.handleRequest(ctx, req))
+			continue
+		}
+		select {
+		case slots <- struct{}{}:
+			pending.Go(func() {
+				defer func() { <-slots }()
+				write(s.handleRequest(ctx, req))
+			})
+		default:
+			write(&rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{-32000, "too many outstanding requests"}})
+		}
+	}
+	pending.Wait()
+	if writeErr != nil {
+		return writeErr
 	}
 	return scanner.Err()
 }
 
+// MCP correlation IDs can be strings or integers, unlike ARTEX entity IDs.
+func validRPCID(id json.RawMessage) bool {
+	if len(id) == 0 {
+		return true
+	}
+	if id[0] == '"' {
+		return len(id) <= 256
+	}
+	_, err := strconv.ParseInt(string(id), 10, 64)
+	return err == nil
+}
+
+func configuredServer() (*mcpServer, error) {
+	token, external := os.LookupEnv("ARTEX_EXTERNAL_TOKEN")
+	if !external {
+		token = strings.TrimSpace(os.Getenv("ARTEX_TOKEN"))
+		external = strings.HasPrefix(token, "artex_ext_")
+	} else if strings.TrimSpace(token) == "" {
+		return nil, errors.New("empty ARTEX_EXTERNAL_TOKEN")
+	}
+	client, err := newAPIClient(os.Getenv("ARTEX_URL"), token)
+	if err != nil {
+		return nil, err
+	}
+	if external {
+		return newExternalServer(client), nil
+	}
+	return newMCPServer(client), nil
+}
+
 func main() {
-	client, err := newAPIClient(os.Getenv("ARTEX_URL"), os.Getenv("ARTEX_TOKEN"))
+	srv, err := configuredServer()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, serverName+":", err)
 		os.Exit(1)
 	}
-	srv := newMCPServer(client)
 	if err := srv.serve(context.Background(), os.Stdin, os.Stdout); err != nil {
-		fmt.Fprintln(os.Stderr, serverName+":", client.sanitizeErr(err.Error()))
+		fmt.Fprintln(os.Stderr, serverName+":", srv.client.sanitizeErr(err.Error()))
 		os.Exit(1)
 	}
 }
