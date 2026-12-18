@@ -185,6 +185,31 @@ func TestBrokerPostgresReplay(t *testing.T) {
 	if len(runtime.Guard.Audit()) != 2 {
 		t.Fatal("expected one guarded execution per call")
 	}
+	// A second reasoning session can own another worker while the first is
+	// still open. Both exact requests remain independently approvable in PG.
+	second := request(200, token, "POST", api+"/intents", `{`+fmt.Sprintf(`"controller_id":%v,"lease_epoch":%v`, a["controller_id"], a["lease_epoch"])+`,"session_id":"sibling","target":"lab.invalid","purpose":"offline sibling"}`)
+	secondLease := fmt.Sprintf(`"controller_id":%v,"lease_epoch":%v,"intent_id":%v`, a["controller_id"], a["lease_epoch"], second["intent_id"])
+	secondWorker := request(200, token, "POST", api+"/workers", `{`+secondLease+`,"session_id":"sibling"}`)
+	secondCalls := fmt.Sprintf("%s/workers/%v/calls/echo", api, secondWorker["worker_id"])
+	firstBody := "{" + lease + `,"tool":"echo","request_key":"parallel-first","arguments":{"message":"first"}}`
+	secondBody := "{" + secondLease + `,"tool":"echo","request_key":"parallel-second","arguments":{"message":"second"}}`
+	firstCall := request(202, token, "POST", calls+"/echo", firstBody)
+	secondCall := request(202, token, "POST", secondCalls, secondBody)
+	request(202, operator, "POST", fmt.Sprintf("%s/calls/%v/decision", panel, firstCall["call_id"]), `{"decision":"approve"}`)
+	request(202, operator, "POST", fmt.Sprintf("%s/calls/%v/decision", panel, secondCall["call_id"]), `{"decision":"approve"}`)
+	for _, tc := range []struct{ path, body, key string }{{calls + "/echo", firstBody, "parallel-first"}, {secondCalls, secondBody, "parallel-second"}} {
+		deadline := time.Now().Add(4 * time.Second)
+		for {
+			replay := request(202, token, "POST", tc.path, tc.body)
+			if replay["status"] == "succeeded" {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("parallel call %s remained %v", tc.key, replay["status"])
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
 }
 
 func TestBrokerRuntimePosture(t *testing.T) {
