@@ -262,16 +262,56 @@ func TestNoExecutionAfterGateChange(t *testing.T) {
 	}
 }
 
+func TestUnknownImmediatelyAfterDispatch(t *testing.T) {
+	for _, why := range []string{"panic", "cancel", "mismatched receipt"} {
+		t.Run(why, func(t *testing.T) {
+			f := setup(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			f.b.ctx = ctx
+			f.b.echo = func(s string) string {
+				f.hits.Add(1)
+				switch why {
+				case "panic":
+					panic("private diagnostic")
+				case "cancel":
+					cancel()
+					return s
+				default:
+					return "private diagnostic"
+				}
+			}
+			id := f.submit()
+			f.req(202, "operator", "POST", decision(id), approve)
+			raw := f.wait(unknown)
+			if strings.Contains(raw, "private diagnostic") || strings.Contains(raw, `"result"`) ||
+				strings.Contains(raw, `"evidence_id"`) || f.submit() != id || f.hits.Load() != 1 {
+				t.Fatal(raw)
+			}
+			history := f.get("/activity")
+			if strings.Count(history, `"kind":"unknown"`) != 1 || strings.Contains(history, "private diagnostic") {
+				t.Fatal(history)
+			}
+			f.post(409, f.work+"/calls/echo", strings.Replace(f.payload, `"key"`, `"new"`, 1))
+		})
+	}
+}
+
 func TestCrashAfterStartIsUnknownAcrossRestart(t *testing.T) {
 	f := setup(t)
-	crash := make(chan struct{})
-	f.b.echo = func(string) string { f.hits.Add(1); close(crash); panic("simulated exit") }
+	// Simulate a crash by also losing the immediate quarantine write.
+	store := &uncertainStore{memory: f.m, at: unknown, lost: make(chan struct{})}
+	f.b.store = store
+	f.b.echo = func(string) string { f.hits.Add(1); panic("simulated exit") }
 	id := f.submit()
 	f.req(202, "operator", "POST", decision(id), approve)
 	select {
-	case <-crash:
+	case <-store.lost:
 	case <-time.After(3 * time.Second):
-		t.Fatal("not dispatched")
+		t.Fatal("missing quarantine attempt")
+	}
+	if field[string](t, f.status(), "status") != running {
+		t.Fatal("expected an unresolved start before expiry")
 	}
 	f.m.Lock()
 	f.m.task.Now = f.m.task.Now.Add(30 * time.Second)

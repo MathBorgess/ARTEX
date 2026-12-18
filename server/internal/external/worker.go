@@ -98,11 +98,23 @@ func (b *Broker) runWorker(ctx context.Context, id int64, c call, input []byte, 
 		return "", unknown
 	}
 	if !policy.Returned() {
-		// Only checking -> denied is legal. If start committed but there
-		// was no handler receipt the durable state stays running -> unknown.
+		// Only checking -> denied is legal. The finalizer quarantines any
+		// committed start without a handler receipt.
 		return "", denied
 	}
-	if result.IsError || len(result.Content) != 1 || result.Content[0].Type != llm.BlockText {
+	return workerResult(c.Tool, result)
+}
+
+// Only the two in-process reads have a complete receipt in the text block.
+// Even successful WebFetch text can be a truncated body or a proxy response.
+func workerResult(tool string, result *llm.ContentBlock) (string, string) {
+	if tool != knowledge && tool != leases {
+		return "", unknown
+	}
+	if result == nil || len(result.Content) != 1 || result.Content[0].Type != llm.BlockText {
+		return "", unknown
+	}
+	if result.IsError {
 		return "", failed
 	}
 	return result.Content[0].Text, succeeded

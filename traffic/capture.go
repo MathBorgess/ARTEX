@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/egress"
+	"github.com/Autumn-27/artex/intercept"
 	mproxy "github.com/lqqyt2423/go-mitmproxy/proxy"
 	xproxy "golang.org/x/net/proxy"
 )
@@ -120,6 +121,7 @@ type upstreamRoute struct {
 	reportOriginFailure func(error)
 	tlsMu               sync.Mutex
 	tlsErr              error
+	externalLimit       *intercept.ExternalRequestLimit
 }
 
 func (r *upstreamRoute) setTLSVerificationError(err error) {
@@ -363,18 +365,6 @@ func (t *Traffic) rememberFlowTask(f *mproxy.Flow) {
 	}
 }
 
-// rememberFingerprintFlow captures the route while the connection is live, so
-// a later body error remains a fingerprint failure after ClientDisconnected.
-func (t *Traffic) rememberFingerprintFlow(f *mproxy.Flow) {
-	c := flowClientConn(f)
-	if c == nil {
-		return
-	}
-	if v, ok := t.routes.Load(c.Id); ok && v.(*upstreamRoute).bypassRewrites {
-		t.fingerprintFlows.Store(keyOf(f), v)
-	}
-}
-
 // rememberFlowStart starts the clock of a flow. It is called once the request
 // is about to leave for the target, after the pacing wait: time the request
 // spent queued by ARTEX itself must not read as a slow target.
@@ -499,16 +489,26 @@ func (t *Traffic) PinUpstream(ctx context.Context, local net.Addr, taskID string
 	if local == nil || dial == nil {
 		return nil, errors.New("pin upstream: no connection or no dialer")
 	}
-	legAddr, err := t.pinLeg()
-	if err != nil {
-		return nil, err
-	}
 	taskID = strings.TrimSpace(taskID)
 	if taskID == "0" || !validCaptureTaskID(taskID) {
 		taskID = ""
 	}
-	ticket := rand.Text()
 	fingerprint, isFingerprint := ctx.Value(fingerprintPinKey{}).(fingerprintPin)
+	limit, external := intercept.ExternalRequestLimitFromContext(ctx)
+	if external {
+		// An external constraint never grants a rewrite exemption. Refuse
+		// ordinary pins, even if the current rule and hook sets are empty.
+		u, err := url.Parse(limit.URL)
+		if !isFingerprint || fingerprint.reportTLSFailure == nil || fingerprint.reportOriginFailure == nil ||
+			taskID == "" || err != nil || !limit.Allows(http.MethodGet, u) {
+			return nil, errors.New("pin upstream: external request requires an immutable, attributed route")
+		}
+	}
+	legAddr, err := t.pinLeg()
+	if err != nil {
+		return nil, err
+	}
+	ticket := rand.Text()
 	route := &upstreamRoute{
 		leg:                 &url.URL{Scheme: "http", User: url.UserPassword(pinLegUser, ticket), Host: legAddr},
 		taskID:              taskID,
@@ -516,6 +516,9 @@ func (t *Traffic) PinUpstream(ctx context.Context, local net.Addr, taskID string
 		verifyTargetTLS:     isFingerprint,
 		reportTLSFailure:    fingerprint.reportTLSFailure,
 		reportOriginFailure: fingerprint.reportOriginFailure,
+	}
+	if external {
+		route.externalLimit = &limit
 	}
 	key := connKey(local.String())
 	pinCtx, cancel := context.WithCancel(context.Background())
@@ -530,7 +533,18 @@ func (t *Traffic) PinUpstream(ctx context.Context, local net.Addr, taskID string
 	// request would not find the pin and would be served unpinned.
 	deadline := time.Now().Add(pinAcceptWait)
 	for {
-		if _, ok := t.conns.Load(key); ok {
+		if id, ok := t.conns.Load(key); ok {
+			if external {
+				// A close can release the address pin before admit handles
+				// bytes already in the socket. Bind this connection now so a
+				// cancelled ticket can never fall back to an ordinary route.
+				actual, _ := t.routes.LoadOrStore(id, route)
+				if current, alive := t.conns.Load(key); actual != route || !alive || current != id {
+					t.routes.CompareAndDelete(id, route)
+					release()
+					return nil, errors.New("pin upstream: external connection changed")
+				}
+			}
 			return release, nil
 		}
 		if ctx.Err() != nil || time.Now().After(deadline) {

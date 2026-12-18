@@ -16,6 +16,7 @@ import (
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/sandbox"
 	"github.com/Autumn-27/norma/hook"
+	"github.com/Autumn-27/norma/llm"
 )
 
 type offlineRunner struct{ t *testing.T }
@@ -78,6 +79,28 @@ func (f *fixture) proposal(name, args string) string {
 const queryArgs = `{"source":"cwe","query":"CWE-20","limit":1}`
 const leaseArgs = `{"host":"lab.invalid"}`
 
+func TestWorkerUncertainResult(t *testing.T) {
+	text := llm.ContentBlock{Type: llm.BlockText, Text: "private diagnostic"}
+	handlerError := &llm.ContentBlock{IsError: true, Content: []llm.ContentBlock{text}}
+	for _, result := range []*llm.ContentBlock{handlerError, {Content: []llm.ContentBlock{text}}} {
+		if message, state := workerResult("WebFetch", result); state != unknown || message != "" {
+			t.Fatalf("unexpected network receipt %q %q", state, message)
+		}
+	}
+	for _, result := range []*llm.ContentBlock{
+		nil, {},
+		{Content: []llm.ContentBlock{text, text}},
+		{Content: []llm.ContentBlock{{Type: llm.BlockToolUse}}},
+	} {
+		if message, state := workerResult(leases, result); state != unknown || message != "" {
+			t.Fatalf("unexpected receipt %q %q", state, message)
+		}
+	}
+	if message, state := workerResult(knowledge, handlerError); state != failed || message != "" {
+		t.Fatalf("unexpected local failure %q %q", state, message)
+	}
+}
+
 func TestWorkerCatalogAndExecution(t *testing.T) {
 	for _, tc := range []struct{ name, args, expect string }{
 		{knowledge, queryArgs, "Improper Input Validation"},
@@ -89,6 +112,7 @@ func TestWorkerCatalogAndExecution(t *testing.T) {
 			w.Stateful.AcquireMutationLease("7", "other.invalid", 234)
 			w.Stateful.AcquireMutationLease("9", "lab.invalid", 345)
 			f.b.ctx = intercept.WithStatefulActor(t.Context(), "9", 345)
+			f.b.ctx = intercept.WithExternalRequestLimit(f.b.ctx, intercept.ExternalRequestLimit{Target: "other.invalid", URL: "https://other.invalid/"})
 			tools := f.tools()
 			if len(tools) != 3 || tools[0].Name != probe || tools[1].Name != leases || tools[2].Name != knowledge {
 				t.Fatalf("unexpected live catalog: %+v", tools)
@@ -106,6 +130,10 @@ func TestWorkerCatalogAndExecution(t *testing.T) {
 			}
 			var posts atomic.Int32
 			w.Guard.Hooks().On(hook.PostToolUse, func(ctx context.Context, e hook.Event) hook.Result {
+				limit, external := intercept.ExternalRequestLimitFromContext(ctx)
+				if !external || limit.Target != "lab.invalid" || limit.URL != "" {
+					t.Error("local read inherited network authority")
+				}
 				info, ok := agent.SandboxRunInfoFromContext(ctx)
 				if !ok || info.TaskID != "7" || info.TaskDir != w.Sandbox.TaskDir || e.ToolName != tc.name || string(e.Input) != tc.args || e.IsError {
 					t.Errorf("unexpected context or effective input for %s: %s", e.ToolName, e.Input)
@@ -156,6 +184,7 @@ func TestWorkerCatalogAndExecution(t *testing.T) {
 func TestWorkerInvalidProposals(t *testing.T) {
 	f, w, _ := setupWorker(t)
 	for _, tc := range []struct{ name, args string }{
+		{"WebFetch", `{"url":"https://lab.invalid/"}`}, {"WebFetch", leaseArgs},
 		{"Bash", leaseArgs}, {"ExecuteExtraTool", queryArgs}, {"list_task_credentials", leaseArgs}, {"wait_for_lease", leaseArgs},
 		{leases, `{}`}, {leases, `{"host":""}`}, {leases, `{"host":"."}`}, {leases, `{"host":"lab.invalid","limit":1}`},
 		{leases, `{"host":"lab.invalid","query":""}`}, {knowledge, `{"source":"other","query":"x"}`},
@@ -301,8 +330,9 @@ func TestWorkerLastGate(t *testing.T) {
 // transaction after the handler ran. Neither may authorize another attempt.
 type uncertainStore struct {
 	*memory
-	at   string
-	lost chan struct{}
+	at        string
+	committed bool
+	lost      chan struct{}
 }
 
 func (u *uncertainStore) update(ctx context.Context, id int64, fn func(task, *ledger) error) error {
@@ -315,7 +345,7 @@ func (u *uncertainStore) update(ctx context.Context, id int64, fn func(task, *le
 		}
 		if len(l.Events) > before && l.Events[before].Kind == u.at {
 			matched = true
-			if u.at == succeeded {
+			if !u.committed {
 				return loss
 			}
 		}
@@ -329,10 +359,17 @@ func (u *uncertainStore) update(ctx context.Context, id int64, fn func(task, *le
 }
 
 func TestWorkerUncertainReceipt(t *testing.T) {
-	for _, at := range []string{running, succeeded} {
-		t.Run(at, func(t *testing.T) {
+	for _, tc := range []struct {
+		name, at, want string
+		committed      bool
+	}{
+		{"lost start acknowledgement", running, unknown, true},
+		{"lost receipt", succeeded, unknown, false},
+		{"lost receipt acknowledgement", succeeded, succeeded, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			f, w, _ := setupWorker(t)
-			u := &uncertainStore{memory: f.m, at: at, lost: make(chan struct{})}
+			u := &uncertainStore{memory: f.m, at: tc.at, committed: tc.committed, lost: make(chan struct{})}
 			f.b.store = u
 			var completed atomic.Int32
 			w.Guard.Hooks().On(hook.PostToolUse, func(_ context.Context, e hook.Event) hook.Result {
@@ -343,20 +380,33 @@ func TestWorkerUncertainReceipt(t *testing.T) {
 			})
 			body := f.proposal(leases, leaseArgs)
 			id := field[int64](t, f.post(202, f.work+"/calls", body), "call_id")
-			f.req(202, "operator", "POST", decision(id), approve)
+			// Execute the approved copy synchronously, so assertions observe
+			// the finalizer even if a success was committed before the error.
+			runner := *f.b
+			f.b.ctx = nil
+			var approved call
+			if err := json.Unmarshal([]byte(f.req(202, "operator", "POST", decision(id), approve)), &approved); err != nil {
+				t.Fatal(err)
+			}
+			runner.execute(7, approved)
 			select {
 			case <-u.lost:
-			case <-time.After(3 * time.Second):
+			default:
 				t.Fatal("expected storage failure")
 			}
-			f.m.Lock()
-			f.m.task.Now = f.m.task.Now.Add(20 * time.Second)
-			f.m.Unlock()
-			f.wait(unknown)
-			f.post(409, f.work+"/calls", strings.Replace(body, `"key"`, `"different"`, 1))
+			// Frozen clock: no sweep can turn running into unknown.
+			raw := f.wait(tc.want)
+			if tc.want == unknown {
+				f.post(409, f.work+"/calls", strings.Replace(body, `"key"`, `"different"`, 1))
+				if strings.Contains(raw, `"result"`) || strings.Contains(raw, `"evidence_id"`) {
+					t.Fatal(raw)
+				}
+			} else if !strings.Contains(raw, `"evidence_id"`) {
+				t.Fatal("lost the committed receipt")
+			}
 			replay := f.post(202, f.work+"/calls", body)
-			if field[int64](t, replay, "call_id") != id || field[string](t, replay, "status") != unknown ||
-				len(w.Guard.Audit()) != 1 || at == running && completed.Load() != 0 || at == succeeded && completed.Load() != 1 {
+			if field[int64](t, replay, "call_id") != id || field[string](t, replay, "status") != tc.want ||
+				len(w.Guard.Audit()) != 1 || tc.at == running && completed.Load() != 0 || tc.at == succeeded && completed.Load() != 1 {
 				t.Fatal(replay)
 			}
 		})

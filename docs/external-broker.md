@@ -93,6 +93,55 @@ model provider. Worker hooks, schema validation, permissions and the live
 lease gate must all pass before the broker commits `running`. There is no
 background task manager, default tool set or internal inference.
 
+## WebFetch safety review
+
+**Disabled.** The catalog, submission validator and worker resolver still
+exclude WebFetch. No external worker has an approved URL. The following
+constraints are defensive checks, exercised with synthetic inputs.
+
+* The proposed input has a single required `url` string of at most 1,024
+  bytes. GET is fixed. No method, headers, body, userinfo, fragment, SDK
+  extraction option or other field is accepted. An explicit path is required.
+* `intercept.ExternalRequestLimit` compares the canonical intent host and
+  exact serialized URL before sandbox DNS. One decision covers one request.
+  All redirects, including same-host hops, are refused. The recorder's
+  upstream dial must match the host and port before normal egress and DNS
+  pinning. The external constraint grants no permission.
+* An ordinary capture pin is mutable. Both rules and tamper hooks can edit
+  a request in `traffic/rewrite_flow.go`. The recorder rejects external
+  requests without an existing immutable, TLS-verifying pin with failure
+  reporting. It checks the GET and URL at the recorder and keeps that
+  route across the rewrite phase. Ordinary flows retain their rules.
+
+Two gaps prevent release.
+
+1. `agent/worker.go` adds the SDK tool outside the managed domain catalog
+   in `agent/toolcatalog.go`. There is no seeded WebFetch worker binding for
+   `store.go` to lock. A separate, default-off external binding needs its
+   own reviewed schema and admission and start locks. An absent or changed
+   row must veto execution. The SDK's interactive permission request also
+   cannot be treated as implicit approval.
+2. Norma v0.4.14 discards body read errors in `tool/webfetch.go`.
+   `TestWebFetchIncompleteBodyLooksSuccessful` observes a 20-byte declared
+   body ending after seven bytes and a successful text result. The plain
+   HTTP pin leg in `traffic/capture.go` can also synthesize a 502 on an
+   upstream error. One text block cannot establish a complete origin receipt.
+   A reviewed transport change must carry origin versus proxy status, body
+   completion or intentional truncation, and capture attribution independently
+   of rendered text. A missing or inconsistent receipt must leave the call
+   unknown. Keep the 16 KiB broker ceiling and withhold partial diagnostics.
+
+The in-memory checks cover vetoes, pin registration and recorder callbacks
+separately. On a host permitting loopback listeners, run the following
+additional checks. They cover the mutable-pin refusal, the existing sandbox
+and recorder paths, and origin failure handling. They do not demonstrate
+an end-to-end external GET.
+
+```sh
+go test -count=1 ./agent -run '^(TestExternalWebFetchRefusesMutableRecorder|TestSandboxWebFetchThroughRecordingProxy|TestSandboxWebFetchRecordingFailureNeverRetriesDirectly|TestWebFetchRecordingProxyAttributesTaskID)$'
+go test -count=1 ./traffic -run '^(TestPinnedFingerprintBypassesRecorderRewrites|TestPinnedFingerprintMidBodyFailureIsNotRecorded|TestPinnedHTTPSFingerprintIsRecorded)$'
+```
+
 ## Durability and limits
 
 PostgreSQL serializes transitions on the task row. A bounded JSONB ledger and
@@ -110,14 +159,17 @@ proposal before committing running. The ledger pins the tool, argument values,
 target, lease epoch and operator. Older pending calls without a pinned grant
 expire. A successful receipt includes result (message, untrusted, sha256) and
 evidence_id, a content digest local to the ledger. Worker result messages
-preserve Norma's untrusted text frame. Errors, results over 16 KiB or
+preserve Norma's untrusted text frame. Local read errors, results over 16 KiB or
 credential-pattern matches return a fixed `failed` receipt. This conservative
 filter can withhold ordinary taxonomy prose. Large controller state responses
 set `results_omitted` and retain evidence IDs. Read individual results with
 `GET W/calls/status`.
 
-Failure to establish permission denies or expires the call. A running
-call missing its receipt after ten seconds or losing authorization becomes
+Failure to establish permission denies or expires the call. An uncertain
+start or result commit, cancellation, panic or malformed receipt triggers a
+bounded attempt to mark the exact running call unknown. A committed receipt
+is preserved. If the process dies or storage is unavailable, a running call
+missing its receipt after ten seconds or losing authorization becomes
 unknown on the next authorized access. No restart dispatch or automatic retry
 exists. Unknown blocks further submissions, including after rotation. There
 is no reconciliation endpoint yet.

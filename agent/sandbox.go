@@ -449,6 +449,9 @@ func SandboxProxyHop(proxy string) string {
 	return ""
 }
 
+// Only the recorder's pinned upstream callback may dial an external origin.
+type recordingUpstreamKey struct{}
+
 // dialRecordingProxyHop opens the recording proxy for a panel tool and pins
 // the connection: every upstream connection the proxy opens for it is dialled
 // by the policy policyFn returns at that time (resolved, checked and pinned in
@@ -473,6 +476,7 @@ func dialRecordingProxyHop(ctx context.Context, label string, policy *sandbox.Eg
 		dialCtx, cancel := context.WithCancel(values)
 		defer cancel()
 		defer context.AfterFunc(legCtx, cancel)()
+		dialCtx = context.WithValue(dialCtx, recordingUpstreamKey{}, true)
 		return sandboxScopeDialContextDynamic(label, policyFn, "", open)(dialCtx, network, target)
 	})
 	if err != nil {
@@ -549,6 +553,11 @@ func sandboxScopeDialContextDynamic(label string, policyFn func(context.Context)
 		if err != nil {
 			return nil, fmt.Errorf("sandbox %s blocked invalid target %q: %w", label, addr, err)
 		}
+		if limit, external := intercept.ExternalRequestLimitFromContext(ctx); external {
+			if !SandboxRequired() || ctx.Value(recordingUpstreamKey{}) != true || hop != "" || !limit.AllowsDial(addr) {
+				return nil, errors.New("sandbox blocked dial outside external intent")
+			}
+		}
 		port, err := strconv.Atoi(portStr)
 		if err != nil || port <= 0 || port > 65535 {
 			return nil, fmt.Errorf("sandbox %s blocked invalid port %q", label, portStr)
@@ -586,6 +595,11 @@ func sandboxRedirectCheck(policy *sandbox.EgressPolicy, check func(*http.Request
 
 func sandboxRedirectCheckDynamic(policyFn func(context.Context) *sandbox.EgressPolicy, check func(*http.Request, []*http.Request) error) func(*http.Request, []*http.Request) error {
 	return func(req *http.Request, via []*http.Request) error {
+		// A single external approval covers one request. Even a same-host
+		// redirect needs a separate decision. Refuse before DNS or target hooks.
+		if _, external := intercept.ExternalRequestLimitFromContext(req.Context()); external {
+			return errors.New("sandbox WebFetch blocked redirect: external request")
+		}
 		var policy *sandbox.EgressPolicy
 		if policyFn != nil {
 			policy = policyFn(req.Context())

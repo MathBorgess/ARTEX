@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"net/url"
 
 	"github.com/Autumn-27/artex/egress"
@@ -33,15 +34,27 @@ func withWebFetch(ctx context.Context, tools []actool.CoreTool, proxy, caCert st
 	dialer := intercept.PinnedDialer("WebFetch", scoped)
 	disableDirect := gated
 	checkRedirect := intercept.RedirectCheck("WebFetch")
+	limit, external := intercept.ExternalRequestLimitFromContext(ctx)
 	var policyFn func(context.Context) *sandbox.EgressPolicy
+	var hop string
 	if SandboxRequired() {
 		policyFn = func(callCtx context.Context) *sandbox.EgressPolicy {
+			if external {
+				current, ok := intercept.ExternalRequestLimitFromContext(callCtx)
+				if !ok || current != limit || !SandboxRequired() {
+					return nil
+				}
+			}
 			if _, ok := SandboxRunInfoFromContext(callCtx); ok {
 				return SandboxEgressPolicy(callCtx)
 			}
+			if external {
+				return nil
+			}
 			return SandboxEgressPolicy(ctx)
 		}
-		dialer = sandboxScopeDialContextDynamic("WebFetch", policyFn, SandboxProxyHop(proxy), dialer)
+		hop = SandboxProxyHop(proxy)
+		dialer = sandboxScopeDialContextDynamic("WebFetch", policyFn, hop, dialer)
 		checkRedirect = sandboxRedirectCheckDynamic(policyFn, checkRedirect)
 		disableDirect = true
 	} else if caCert != "" {
@@ -54,10 +67,34 @@ func withWebFetch(ctx context.Context, tools []actool.CoreTool, proxy, caCert st
 	webFetch := actool.NewWebFetch(actool.WebFetchConfig{Proxy: proxy, CACert: caCert, CheckRedirect: checkRedirect,
 		DialContext: dialer, DisableDirectRetry: disableDirect})
 	var wrapped actool.CoreTool = governedFetch{webFetch}
-	if SandboxRequired() {
+	if policyFn != nil {
 		wrapped = &sandboxScopeWebFetchTool{CoreTool: wrapped, policyFn: policyFn}
 	}
+	wrapped = limitedWebFetch{CoreTool: wrapped, limit: limit, external: external, hop: hop}
 	return append(tools[:len(tools):len(tools)], wrapped)
+}
+
+// A tool constructed outside an external call cannot be borrowed by one,
+// including a tool constructed when sandbox mode was off.
+type limitedWebFetch struct {
+	actool.CoreTool
+	limit    intercept.ExternalRequestLimit
+	external bool
+	hop      string
+}
+
+func (f limitedWebFetch) Call(ctx context.Context, input json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
+	limit, external := intercept.ExternalRequestLimitFromContext(ctx)
+	if external || f.external {
+		// Only the canonical single-field input is allowed, with no SDK options.
+		expected, _ := json.Marshal(map[string]string{"url": limit.URL})
+		u, err := url.Parse(limit.URL)
+		if !external || !f.external || limit != f.limit || !SandboxRequired() || f.hop == "" ||
+			err != nil || !limit.Allows(http.MethodGet, u) || string(input) != string(expected) {
+			return actool.Errorf("Error: sandbox WebFetch blocked: unapproved external request"), nil
+		}
+	}
+	return f.CoreTool.Call(ctx, input, tc)
 }
 
 // egressGovernor resolves the governor of a WebFetch call, once per call so a

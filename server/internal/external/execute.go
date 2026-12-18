@@ -3,8 +3,11 @@ package external
 import (
 	"context"
 	"encoding/json"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
+
+	"github.com/Autumn-27/artex/intercept"
 )
 
 // Gate is retained for the original in-memory echo fixture only.
@@ -18,8 +21,10 @@ func (b *Broker) execute(id int64, accepted call) {
 	}
 	ctx, cancel := context.WithTimeout(b.ctx, 10*time.Second)
 	defer cancel()
-	// A panic, process exit or ambiguous commit leaves checking/running in
-	// storage. Recovery only expires or quarantines it. Never re-dispatch.
+	// No current proposal approves an HTTP request. Never inherit an
+	// ambient URL in a worker, echo hook or nested tool.
+	ctx = intercept.WithExternalRequestLimit(ctx, intercept.ExternalRequestLimit{Target: accepted.Target})
+	// A process exit or unavailable store still leaves sweep as the fallback.
 	defer func() { _ = recover() }()
 
 	// Each check reloads the exact operator-approved request. Return true
@@ -44,8 +49,24 @@ func (b *Broker) execute(id int64, accepted call) {
 		return err == nil && matched && ctx.Err() == nil
 	}
 	live := func(ctx context.Context) bool { return update(ctx, checking, nil) }
+	var attempted atomic.Bool
+	var settled bool
+	defer func() {
+		if settled || !attempted.Load() {
+			return
+		}
+		// A cancelled call, panic or lost acknowledgement may have left
+		// a durable start. Only quarantine that exact running call. Never
+		// replace a committed receipt, retry the handler or retain an error.
+		final, stop := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer stop()
+		update(final, running, func(t task, l *ledger, c *call) {
+			l.transition(t, c, unknown, 0)
+		})
+	}()
 	start := func(ctx context.Context) bool {
 		return update(ctx, checking, func(t task, l *ledger, c *call) {
+			attempted.Store(true) // the commit itself may lose its acknowledgement
 			l.transition(t, c, running, 10*time.Second)
 		})
 	}
@@ -82,12 +103,15 @@ func (b *Broker) execute(id int64, accepted call) {
 	case denied:
 		update(ctx, checking, func(t task, l *ledger, c *call) { l.transition(t, c, denied, 0) })
 	case failed, succeeded:
-		// Retain the complete bounded Norma result or a fixed failure.
-		// Never persist private diagnostics, partial output or a raw error.
+		// Only known local reads can conclusively fail the output filter
+		// without an uncertain external effect.
 		if state == failed || message == "" || len(message) > maxOutput || !utf8.ValidString(message) || secret.MatchString(message) {
+			if accepted.Tool != knowledge && accepted.Tool != leases && accepted.Tool != probe {
+				return
+			}
 			state, message = failed, "worker result unavailable"
 		}
-		update(ctx, running, func(t task, l *ledger, c *call) {
+		settled = update(ctx, running, func(t task, l *ledger, c *call) {
 			c.Result = &receipt{Untrusted: true, Message: message, SHA256: digest(message)}
 			c.EvidenceID = "sha256:" + c.Result.SHA256
 			l.transition(t, c, state, 0)

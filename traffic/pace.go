@@ -2,6 +2,7 @@ package traffic
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net"
 	"net/http"
@@ -47,15 +48,25 @@ func (s *sink) Requestheaders(f *mproxy.Flow) {
 	}
 	if s.t != nil {
 		if route, ok := s.t.routes.Load(id); ok {
-			if err := route.(*upstreamRoute).tlsVerificationError(); err != nil {
+			pin := route.(*upstreamRoute)
+			if err := pin.tlsVerificationError(); err != nil {
 				// The recorder authenticated fingerprint TLS after its upstream
 				// handshake. Refuse before forwarding any HTTP bytes; the caller's
 				// synchronized error slot restores err instead of storing this 502.
 				f.Response = &mproxy.Response{StatusCode: http.StatusBadGateway, Header: make(http.Header)}
 				return
 			}
+			if limit := pin.externalLimit; limit != nil && !limit.Allows(f.Request.Method, f.Request.URL) {
+				pin.reportOriginFailure(errors.New("external request differs from approval"))
+				f.Response = &mproxy.Response{StatusCode: http.StatusForbidden, Header: make(http.Header)}
+				return
+			}
+			if pin.bypassRewrites {
+				// Keep this exact route through the rewrite phase and any
+				// later body error, including after ClientDisconnected.
+				s.t.fingerprintFlows.Store(keyOf(f), pin)
+			}
 		}
-		s.t.rememberFingerprintFlow(f)
 		s.t.rememberFlowTask(f)
 	}
 	if otherUpstream(f) {
