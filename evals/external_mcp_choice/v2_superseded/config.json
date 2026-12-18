@@ -1,0 +1,18 @@
+{
+  "version": 2,
+  "adapter": "real cmd/artex-mcp-server stdio binary built from this checkout",
+  "api": "Python stdlib mock on ephemeral 127.0.0.1 port; synthetic fixture only",
+  "harness": "Codex CLI --no-daemon exec --ephemeral --ignore-user-config --skip-git-repo-check --sandbox read-only --json",
+  "requested_model": "gpt-6-sol",
+  "mcp_name": "artex",
+  "credential": "synthetic task bearer generated in memory; forwarded through ARTEX_EXTERNAL_TOKEN only",
+  "tools": "ARTEX external MCP catalog plus frozen worker catalog from native/HTTP/BugHunter code; one synthetic read_capture fixture",
+  "execution": "disabled by default; explicit --execute-model required after owner is informed",
+  "network": "No external target, Colima, Docker, Postgres or browser. Mock API binds loopback only.",
+  "limits": {
+    "case_timeout_seconds": 120,
+    "max_output_bytes": 2000000
+  },
+  "retention": "Write full redacted Codex JSONL and mock API event JSONL, hashes and verdict to user-selected private output directory; never write bearer to tracked files. Preserve evidence until owner evaluates it.",
+  "supersedes": "v1_superseded/config.json"
+}
