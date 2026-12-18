@@ -103,9 +103,10 @@ are in [external.go](external.go) and [bootstrap.go](bootstrap.go). Here `T` is
 3. Check `task_state`, create an intent and open its worker using the same
    reasoning session ID. Pass `intent_id` and `worker_id` to worker operations.
    Discovery returns data and never adds new MCP tools.
-4. Choose a name from `worker_tools`. The current fixed MCP schema accepts
-   `echo`, `knowledge_lookup` and `lease_status`; the broker may withhold a
-   tool for this worker's live binding and scope. For a synthetic check, submit
+4. Choose a name and arguments from `worker_tools`. The current broker admits
+   `echo`, `knowledge_lookup` and `lease_status`, subject to each worker's live
+   binding and scope. The MCP submit schema remains generic as that catalog
+   grows. For a synthetic check, submit
    `"tool":"echo"`, a unique `request_key`
    and `"arguments":{"message":"fixture"}` along with the handles. Expect
    a JSON receipt with `call_id` and `status`, including on HTTP 202.
