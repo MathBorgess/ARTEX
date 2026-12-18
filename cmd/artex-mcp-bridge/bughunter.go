@@ -115,6 +115,20 @@ func (a bugHunterAdapter) descriptors() []sandbox.MCPTool {
 				required = append(required, "lead_id", "status")
 			}
 		}
+		switch short {
+		case "bughunter_attack_surface", "bughunter_subdomains", "bughunter_endpoints", "bughunter_parameters":
+			description = "Read existing task-local recon artifacts only. Missing artifacts return not_run, distinct from a present empty result; no discovery or network request."
+		case "bughunter_list_findings":
+			description = "List task-local BugHunter finding files. These are separate from ARTEX exploration graph findings."
+		case "bughunter_validate", "bughunter_get_validation":
+			description = "Read existing task-local validation.json and its recorded status; no validation test is performed."
+		case "bughunter_get_evidence":
+			description = "Read task-local validation.json. STORED requires a validated_finding with a proof field or linked evidence ID in that file; ARTEX does not replay target traffic."
+		case "bughunter_generate_report", "bughunter_get_report":
+			description = "List existing task-local report drafts; no report is generated or submitted."
+		case "bughunter_update_lead":
+			description = "Persistently update an existing lead in the task-local ledger. The reported state is only a local label; it does not submit a report."
+		}
 		if bugHunterPlanNames[short] {
 			description = "plan_only=true: return individual calls for the harness; no scan, network request, subprocess or write."
 		}
@@ -530,6 +544,8 @@ func (a bugHunterAdapter) run(ctx context.Context, short string, in map[string]j
 		return map[string]any{"status": "completed", "target": target, "in_scope": true, "scope_source": "artex_runner_request"}, nil
 	case "bughunter_attack_surface":
 		counts := map[string]int{}
+		present := map[string]bool{}
+		presentCount := 0
 		for _, rel := range []string{"subdomains/all.txt", "live/urls.txt", "urls/all.txt", "params/all.txt"} {
 			raw, err := a.read(bhArtifactPath(target, rel))
 			if err != nil {
@@ -537,8 +553,20 @@ func (a bugHunterAdapter) run(ctx context.Context, short string, in map[string]j
 			}
 			n, _ := bhLines(raw, 0)
 			counts[rel] = n
+			present[rel] = raw != nil
+			if raw != nil {
+				presentCount++
+			}
 		}
-		return map[string]any{"status": "completed", "target": target, "counts": counts, "source": "task_workspace"}, nil
+		status := "partial"
+		if presentCount == 0 {
+			status = "not_run"
+		} else if present["subdomains/all.txt"] &&
+			(present["live/urls.txt"] || present["urls/all.txt"]) && present["params/all.txt"] {
+			status = "completed"
+		}
+		return map[string]any{"status": status, "target": target, "counts": counts,
+			"artifact_present": present, "source": "task_workspace"}, nil
 	case "bughunter_subdomains", "bughunter_endpoints", "bughunter_parameters":
 		return a.reconList(short, target, bhLimit(in, 50))
 	case "bughunter_list_findings":
@@ -624,19 +652,29 @@ func (a bugHunterAdapter) reconList(short, target string, limit int) (any, error
 	var raw []byte
 	var err error
 	used := files[0]
+	found := false
 	for _, rel := range files {
-		raw, err = a.read(bhArtifactPath(target, rel))
+		candidate, readErr := a.read(bhArtifactPath(target, rel))
+		err = readErr
 		if err != nil {
 			return nil, err
 		}
-		used = rel
-		if len(raw) > 0 {
+		if candidate != nil && !found {
+			raw, used, found = candidate, rel, true
+		}
+		if len(candidate) > 0 {
+			raw, used = candidate, rel
 			break
 		}
 	}
+	if !found {
+		return map[string]any{"status": "not_run", "target": target, "source": "task_workspace",
+			"path": bhArtifactPath(target, used), "artifact_present": false,
+			"total": nil, "items": []string{}, "reason": "no task-local recon artifact"}, nil
+	}
 	total, items := bhLines(raw, limit)
 	return map[string]any{"status": "completed", "target": target, "source": "task_workspace",
-		"path": bhArtifactPath(target, used), "total": total, "items": items}, nil
+		"path": bhArtifactPath(target, used), "artifact_present": true, "total": total, "items": items}, nil
 }
 
 func (a bugHunterAdapter) subroot(rel string) (*os.File, error) {
@@ -759,8 +797,13 @@ func (a bugHunterAdapter) validation(target string) (any, error) {
 		return nil, err
 	}
 	if len(raw) == 0 {
+		validationStatus := "not_run"
+		if raw != nil {
+			validationStatus = "unknown"
+		}
 		return map[string]any{"status": "insufficient_data", "target": target,
-			"validation": nil, "reason": "no task-local validation artifact"}, nil
+			"artifact_present": raw != nil, "validation_status": validationStatus,
+			"validation": nil, "reason": "task-local validation artifact is missing or empty"}, nil
 	}
 	value, err := bhJSON(raw)
 	if err != nil {
@@ -768,9 +811,22 @@ func (a bugHunterAdapter) validation(target string) (any, error) {
 	}
 	if value == nil {
 		return map[string]any{"status": "insufficient_data", "target": target,
+			"artifact_present": true, "validation_status": "unknown",
 			"validation": nil, "reason": "task-local validation artifact contains no evidence"}, nil
 	}
-	return map[string]any{"status": "completed", "target": target, "validation": value,
+	validation, ok := value.(map[string]any)
+	validationStatus, _ := validation["status"].(string)
+	if !ok || len(validation) == 0 {
+		return map[string]any{"status": "insufficient_data", "target": target,
+			"artifact_present": true, "validation_status": "unknown", "validation": value,
+			"reason": "task-local validation artifact has no recorded result",
+			"source": "task_workspace", "content_sha256": bhDigest(raw)}, nil
+	}
+	if validationStatus == "" {
+		validationStatus = "unknown"
+	}
+	return map[string]any{"status": "completed", "target": target, "artifact_present": true,
+		"validation_status": validationStatus, "validation": value,
 		"source": "task_workspace", "content_sha256": bhDigest(raw)}, nil
 }
 
@@ -783,12 +839,65 @@ func (a bugHunterAdapter) evidence(target string) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if value == nil {
+	if len(raw) == 0 || value == nil {
+		validationStatus := "not_run"
+		if raw != nil {
+			validationStatus = "unknown"
+		}
 		return map[string]any{"status": "insufficient_data", "target": target,
-			"evidence_type": "UNVERIFIED", "reason": "no task-local validation evidence"}, nil
+			"artifact_present": raw != nil, "evidence_type": "UNVERIFIED",
+			"validation_status": validationStatus, "observed_by_artex": false, "source": "task_workspace",
+			"reason": "no task-local validation evidence"}, nil
 	}
-	return map[string]any{"status": "completed", "target": target, "evidence_type": "STORED",
-		"validation": value, "content_sha256": bhDigest(raw)}, nil
+	validation, ok := value.(map[string]any)
+	validationStatus, _ := validation["status"].(string)
+	if validationStatus == "" {
+		validationStatus = "unknown"
+	}
+	status, evidenceType := "insufficient_data", "UNVERIFIED"
+	if ok && validationStatus == "validated_finding" && bhValidationHasProof(validation) {
+		status, evidenceType = "completed", "STORED"
+	}
+	result := map[string]any{"status": status, "target": target, "artifact_present": true,
+		"validation_status": validationStatus, "evidence_type": evidenceType,
+		"observed_by_artex": false, "source": "task_workspace",
+		"validation": value, "content_sha256": bhDigest(raw)}
+	if status != "completed" {
+		result["reason"] = "no validated finding with a nonempty stored proof or linked evidence ID"
+	}
+	return result, nil
+}
+
+func bhValidationHasProof(validation map[string]any) bool {
+	if reasons, ok := validation["rejection_reasons"].([]any); ok && len(reasons) > 0 {
+		return false
+	}
+	if verdict, ok := validation["gate_verdict"].(string); ok && verdict != "pass" {
+		return false
+	}
+	if gates, ok := validation["gates"].(map[string]any); ok {
+		for _, gate := range []string{"is_real", "in_scope", "exploitable", "not_duplicate"} {
+			result, ok := gates[gate].(map[string]any)
+			if !ok || result["passed"] != true {
+				return false
+			}
+		}
+	}
+	if validation["evidence_linked"] == true {
+		if id, ok := validation["evidence_id"].(string); ok && strings.TrimSpace(id) != "" && id != "[redacted]" {
+			return true
+		}
+	}
+	proof, _ := validation["curl_poc"].(string)
+	if proof == "" {
+		if finding, ok := validation["finding"].(map[string]any); ok {
+			proof, _ = finding["curl_poc"].(string)
+		}
+	}
+	if proof == "" {
+		proof, _ = validation["observation"].(string)
+	}
+	return strings.TrimSpace(proof) != "" && proof != "[redacted]"
 }
 
 func (a bugHunterAdapter) reports(target, findingID string) (any, error) {

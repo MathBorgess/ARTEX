@@ -103,13 +103,18 @@ are in [external.go](external.go) and [bootstrap.go](bootstrap.go). Here `T` is
 3. Check `task_state`, create an intent and open its worker using the same
    reasoning session ID. Pass `intent_id` and `worker_id` to worker operations.
    Discovery returns data and never adds new MCP tools.
-4. Choose a name and arguments from `worker_tools`. The current broker admits
-   `echo`, `knowledge_lookup` and `lease_status`, subject to each worker's live
-   binding and scope. The MCP submit schema remains generic as that catalog
-   grows. For a synthetic check, submit
+4. Choose a name and arguments from the live `worker_tools` catalog. The broker
+   can admit `echo`, `knowledge_lookup`, `lease_status`, `http_get`, eligible
+   native worker reads and writes, and exact-name allowlisted task-scoped MCP
+   tools such as `artex-bughunter`. Availability depends on the task, worker
+   binding, scope, sandbox, operator configuration and approval. For a
+   synthetic check, submit
    `"tool":"echo"`, a unique `request_key`
    and `"arguments":{"message":"fixture"}` along with the handles. Expect
-   a JSON receipt with `call_id` and `status`, including on HTTP 202.
+   a JSON receipt with `call_id` and `status`, including on HTTP 202. A receipt
+   marked `succeeded` means the worker call returned a payload; inspect a
+   BugHunter payload's own `status`, `artifact_present` and
+   `validation_status` before concluding that discovery or validation ran.
    Read status by **either** call ID **or** request key. Reconcile a timeout
    or missing receipt by key before considering another submission. Approval
    stays with the human operator. The facade never waits for execution or retries

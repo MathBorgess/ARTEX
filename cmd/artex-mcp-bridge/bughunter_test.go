@@ -80,6 +80,87 @@ func TestBugHunterCatalogHas25TaskScopedContracts(t *testing.T) {
 	}
 }
 
+func TestBugHunterDescriptionsStateEffectsAndSources(t *testing.T) {
+	a := bugHunterAdapter{workspace: t.TempDir()}
+	descriptions := map[string]string{}
+	for _, descriptor := range a.descriptors() {
+		descriptions[strings.TrimPrefix(descriptor.Name, "mcp__artex-bughunter__")] = descriptor.Description
+	}
+	for _, tc := range []struct{ name, expected string }{
+		{"bughunter_update_lead", "Persistently update"},
+		{"bughunter_list_findings", "separate from ARTEX"},
+		{"bughunter_validate", "no validation test"},
+		{"bughunter_get_validation", "no validation test"},
+		{"bughunter_generate_report", "no report is generated"},
+		{"bughunter_get_report", "no report is generated"},
+		{"bughunter_get_evidence", "does not replay target traffic"},
+		{"bughunter_recon", "plan_only=true"},
+	} {
+		if !strings.Contains(descriptions[tc.name], tc.expected) {
+			t.Errorf("%s description %q misses %q", tc.name, descriptions[tc.name], tc.expected)
+		}
+	}
+	if !strings.Contains(descriptions["bughunter_update_lead"], "does not submit a report") {
+		t.Fatal("lead status reported must not imply external submission")
+	}
+}
+
+func TestBugHunterReconDistinguishesMissingFromPresentEmpty(t *testing.T) {
+	a := bugHunterAdapter{workspace: t.TempDir()}
+	for _, name := range []string{"bughunter_subdomains", "bughunter_endpoints", "bughunter_parameters"} {
+		out := bhTestCall(t, a, name, `{"target":"lab.invalid"}`, "lab.invalid")
+		if out["status"] != "not_run" || out["artifact_present"] != false || out["total"] != nil {
+			t.Fatalf("%s missing artifact looked like zero findings: %+v", name, out)
+		}
+	}
+	out := bhTestCall(t, a, "bughunter_attack_surface", `{"target":"lab.invalid"}`, "lab.invalid")
+	if out["status"] != "not_run" {
+		t.Fatalf("missing attack surface looked complete: %+v", out)
+	}
+	bhWrite(t, a.workspace, "recon/lab.invalid/subdomains/all.txt", "")
+	bhWrite(t, a.workspace, "recon/lab.invalid/urls/all.txt", "")
+	bhWrite(t, a.workspace, "recon/lab.invalid/params/all.txt", "")
+	for _, name := range []string{"bughunter_subdomains", "bughunter_endpoints", "bughunter_parameters"} {
+		out := bhTestCall(t, a, name, `{"target":"lab.invalid"}`, "lab.invalid")
+		if out["status"] != "completed" || out["artifact_present"] != true || out["total"] != float64(0) {
+			t.Fatalf("%s present empty artifact looked not-run: %+v", name, out)
+		}
+	}
+	out = bhTestCall(t, a, "bughunter_attack_surface", `{"target":"lab.invalid"}`, "lab.invalid")
+	if out["status"] != "completed" || out["artifact_present"].(map[string]any)["urls/all.txt"] != true {
+		t.Fatalf("endpoint fallback was not counted as present: %+v", out)
+	}
+}
+
+func TestBugHunterEvidenceSeparatesArtifactFromValidationResult(t *testing.T) {
+	a := bugHunterAdapter{workspace: t.TempDir()}
+	for _, tc := range []struct {
+		name, file, status, validationStatus, evidenceType string
+	}{
+		{"empty object", `{}`, "insufficient_data", "unknown", "UNVERIFIED"},
+		{"failed", `{"status":"failed","observation":"request rejected"}`, "insufficient_data", "failed", "UNVERIFIED"},
+		{"scanner hit", `{"status":"scanner_hit","curl_poc":"curl http://lab.invalid"}`, "insufficient_data", "scanner_hit", "UNVERIFIED"},
+		{"no proof", `{"status":"validated_finding"}`, "insufficient_data", "validated_finding", "UNVERIFIED"},
+		{"failed gate", `{"status":"validated_finding","curl_poc":"curl http://lab.invalid","gate_verdict":"fail"}`, "insufficient_data", "validated_finding", "UNVERIFIED"},
+		{"rejected", `{"status":"validated_finding","curl_poc":"curl http://lab.invalid","rejection_reasons":["out of scope"]}`, "insufficient_data", "validated_finding", "UNVERIFIED"},
+		{"with proof", `{"status":"validated_finding","curl_poc":"curl http://lab.invalid"}`, "completed", "validated_finding", "STORED"},
+		{"linked evidence", `{"status":"validated_finding","gate_verdict":"pass","evidence_linked":true,"evidence_id":"ev-123"}`, "completed", "validated_finding", "STORED"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bhWrite(t, a.workspace, "findings/lab.invalid/validation.json", tc.file)
+			out := bhTestCall(t, a, "bughunter_get_evidence", `{"target":"lab.invalid"}`, "lab.invalid")
+			if out["status"] != tc.status || out["validation_status"] != tc.validationStatus ||
+				out["evidence_type"] != tc.evidenceType || out["artifact_present"] != true || out["observed_by_artex"] != false {
+				t.Fatalf("wrong evidence semantics: %+v", out)
+			}
+			validation := bhTestCall(t, a, "bughunter_get_validation", `{"target":"lab.invalid"}`, "lab.invalid")
+			if validation["artifact_present"] != true || validation["validation_status"] != tc.validationStatus {
+				t.Fatalf("validation read hid its recorded status: %+v", validation)
+			}
+		})
+	}
+}
+
 func TestBugHunterCompositeToolsOnlyPlanAtomicCalls(t *testing.T) {
 	a := bugHunterAdapter{workspace: t.TempDir()}
 	for _, tc := range []struct{ name, input string }{
@@ -239,6 +320,13 @@ func TestBugHunterMissingArtifactsDoNotClaimValidationOrReport(t *testing.T) {
 		out := bhTestCall(t, a, name, `{"target":"lab.invalid"}`, "lab.invalid")
 		if out["status"] != "insufficient_data" || out["content_sha256"] != nil {
 			t.Fatalf("%s falsely claimed an artifact: %+v", name, out)
+		}
+	}
+	bhWrite(t, a.workspace, "findings/lab.invalid/validation.json", "")
+	for _, name := range []string{"bughunter_get_validation", "bughunter_get_evidence"} {
+		out := bhTestCall(t, a, name, `{"target":"lab.invalid"}`, "lab.invalid")
+		if out["status"] != "insufficient_data" || out["artifact_present"] != true || out["validation_status"] != "unknown" {
+			t.Fatalf("%s misclassified present empty validation: %+v", name, out)
 		}
 	}
 	bhWrite(t, a.workspace, "findings/lab.invalid/validation.json", "null")
