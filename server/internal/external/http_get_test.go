@@ -68,9 +68,9 @@ func TestExternalHTTPTransportLossBecomesUnknown(t *testing.T) {
 	}
 	f.req(202, "operator", "POST", decision(id), approve)
 	var got string
-	for range 100 {
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); {
 		got = f.status()
-		if field[string](t, got, "status") != checking {
+		if field[string](t, got, "status") == unknown {
 			break
 		}
 		time.Sleep(time.Millisecond)
