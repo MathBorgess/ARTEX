@@ -571,8 +571,12 @@ function TaskDetail({ id }: { id: string }) {
         <TabsContent value="sessions" className="mt-0">
           {external ? (
             <>
-              {snapshotError && <p role="alert" className="mb-3 text-destructive">{snapshotError}</p>}
-              <ExternalSessions task={task} refresh={load} stale={!!snapshotError} />
+              {snapshotError && (
+                <p role="alert" className="mb-3 text-destructive">
+                  {snapshotError}
+                </p>
+              )}
+              <ExternalSessions task={task} stale={!!snapshotError} />
             </>
           ) : (
             <SessionsTab taskId={id} taskPaused={task.status === "paused"} pendingIntercepts={pendingSummary.agents} />

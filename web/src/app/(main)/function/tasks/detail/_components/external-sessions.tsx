@@ -2,16 +2,28 @@
 
 import * as React from "react";
 
+import { Button } from "@/components/ui/button";
 import { t } from "@/i18n";
-import { mergeActivities } from "@/lib/activity-merge";
 import { api } from "@/lib/api";
 import { MOCK } from "@/lib/mock/enabled";
 import { setVisibleInterval } from "@/lib/polling";
-import type { Activity, Task } from "@/lib/types";
+import type { ExternalCall, ExternalEvent, ExternalHarness, Task } from "@/lib/types";
 
-function reported(value?: string | boolean | null) {
+import { ExternalCredential } from "./external-credential";
+
+function reported(value?: string | boolean | number | null) {
   if (typeof value === "boolean") return value ? t("On") : t("Off");
   return String(value ?? "").trim() || t("unknown");
+}
+
+// A JSON null is an empty Go slice. An absent field has no reported state.
+function records<T>(items?: T[] | null): T[] | undefined {
+  if (items === null) return [];
+  return items;
+}
+
+function binaryState(value: boolean, yes: string, no: string) {
+  if (typeof value === "boolean") return value ? yes : no;
 }
 
 function Records({
@@ -21,7 +33,7 @@ function Records({
 }: {
   title: string;
   headers: string[];
-  rows?: { id: string; cells: (string | undefined)[] }[];
+  rows?: { id: number; cells: (string | number | boolean | undefined)[] }[];
 }) {
   return (
     <section className="min-w-0 rounded-xl border p-4">
@@ -42,7 +54,7 @@ function Records({
               {rows.map(({ id, cells }) => (
                 <tr key={id} className="border-t align-top">
                   {cells.map((cell, index) => (
-                    <td key={headers[index]} className="max-w-lg py-2 pr-4 whitespace-pre-wrap wrap-anywhere">
+                    <td key={headers[index]} className="wrap-anywhere max-w-lg whitespace-pre-wrap py-2 pr-4">
                       {reported(cell)}
                     </td>
                   ))}
@@ -52,17 +64,17 @@ function Records({
           </table>
         </div>
       ) : (
-        <p className="text-xs text-muted-foreground">{rows ? t("No records yet.") : t("unknown")}</p>
+        <p className="text-muted-foreground text-xs">{rows ? t("No records yet.") : t("unknown")}</p>
       )}
     </section>
   );
 }
 
-function InstructionForm({ task, refresh }: { task: Task; refresh: () => void }) {
+function InstructionForm({ task, refresh, unavailable }: { task: Task; refresh: () => void; unavailable: boolean }) {
   const [text, setText] = React.useState("");
   const [pending, setPending] = React.useState(false);
   const [message, setMessage] = React.useState("");
-  const disabled = !MOCK || pending || ["done", "failed", "timeout"].includes(task.status);
+  const disabled = unavailable || pending || ["done", "failed", "timeout"].includes(task.status);
 
   async function submit(event: React.FormEvent) {
     event.preventDefault();
@@ -70,13 +82,15 @@ function InstructionForm({ task, refresh }: { task: Task; refresh: () => void })
     setPending(true);
     setMessage("");
     try {
-      const receipt = await api.queueDemoInstruction(task.id, text);
+      const receipt = await api.queueExternalInstruction(task.id, text);
       setText("");
-      setMessage(`${t("Queued")} #${receipt.id}`);
-      refresh();
+      setMessage(`${t("Queued")} #${receipt.instruction_id}`);
     } catch (error) {
-      setMessage((error as Error).message);
+      setMessage(
+        error instanceof Error ? error.message : t("Request unconfirmed. Check the latest state before trying again."),
+      );
     } finally {
+      refresh();
       setPending(false);
     }
   }
@@ -86,7 +100,7 @@ function InstructionForm({ task, refresh }: { task: Task; refresh: () => void })
       <label htmlFor="external-instruction" className="font-medium">
         {t("Instruction")}
       </label>
-      <p id="queue-note" className="text-xs text-muted-foreground">
+      <p id="queue-note" className="text-muted-foreground text-xs">
         {t(
           "Instructions wait for an active harness loop. Connecting alone does not start it. There is no internal fallback.",
         )}
@@ -100,13 +114,13 @@ function InstructionForm({ task, refresh }: { task: Task; refresh: () => void })
         onChange={(event) => setText(event.target.value)}
       />
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <span id="queue-mode" className="text-xs text-muted-foreground">
-          {MOCK ? t("Simulation only. No execution.") : t("Available in mock mode only.")}
+        <span id="queue-mode" className="text-muted-foreground text-xs">
+          {MOCK ? t("Simulation only. No execution.") : t("Use 1–1024 bytes of synthetic text. Never include secrets.")}
         </span>
         <button
           type="submit"
           disabled={disabled || !text.trim()}
-          className="rounded-lg bg-primary px-3 py-2 text-xs font-medium text-primary-foreground disabled:opacity-50"
+          className="rounded-lg bg-primary px-3 py-2 font-medium text-primary-foreground text-xs disabled:opacity-50"
         >
           {t("Queue instruction")}
         </button>
@@ -118,115 +132,312 @@ function InstructionForm({ task, refresh }: { task: Task; refresh: () => void })
   );
 }
 
-// Sessions and Broadcast share the persisted intent IDs. A queued instruction is never an activity.
-function ExternalHistory({ taskId }: { taskId: string }) {
-  const [page, setPage] = React.useState<Awaited<ReturnType<typeof api.intentsPage>> | null>();
-  const [activity, setActivity] = React.useState<Activity[] | null>();
-  React.useEffect(() => {
-    let disposed = false;
-    let loading = false;
-    let cursor = 0;
-    let history: Activity[] = [];
-    async function load() {
-      if (loading) return;
-      loading = true;
-      const [intents, events] = await Promise.allSettled([
-        api.intentsPage(taskId),
-        api.activity(taskId, { since: cursor, limit: 100 }),
-      ]);
-      loading = false;
-      if (disposed) return;
-      setPage(intents.status === "fulfilled" ? intents.value : null);
-      if (events.status === "fulfilled") {
-        cursor = Math.max(cursor, events.value.cursor);
-        history = mergeActivities(history, events.value.items).slice(-100);
-        setActivity(history);
-      } else {
-        setActivity(null);
-      }
+function PendingCall({
+  id,
+  call,
+  target,
+  refresh,
+}: {
+  id: string;
+  call: ExternalCall;
+  target?: string;
+  refresh: (error?: string) => void;
+}) {
+  const [busy, setBusy] = React.useState(false);
+  async function decide(decision: "approve" | "deny") {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await api.decideExternalCall(id, call.call_id, decision);
+      // 202 means checking. Only the next broker snapshot can establish success.
+      refresh();
+    } catch (error) {
+      refresh((error as Error).message);
     }
-    void load();
-    const stop = setVisibleInterval(load, 5000);
-    return () => {
-      disposed = true;
-      stop();
-    };
-  }, [taskId]);
+  }
 
-  if (page === undefined) return <p>{t("Loading…")}</p>;
   return (
-    <>
-      <Records
-        title={page?.hasMore ? t("Latest {count} intents", { count: page.items.length }) : t("Intents")}
-        headers={["ID", t("State"), t("Source")]}
-        rows={page?.items.map(({ id, state, origin }) => ({ id, cells: [id, state, origin] }))}
-      />
-      <Records
-        title={t("Activity feed")}
-        headers={["ID", t("Worker"), t("Intent"), t("Tool"), t("Summary")]}
-        rows={activity?.map((item) => ({
-          id: String(item.seq),
-          cells: [String(item.seq), item.worker, item.intent_id, item.tool, item.summary],
-        }))}
-      />
-    </>
+    <section className="wrap-anywhere grid gap-2 rounded-xl border p-4 text-sm">
+      <h3 className="font-medium">
+        {t("Pending approval")} · {call.tool} #{call.call_id}
+      </h3>
+      <p className="text-muted-foreground text-xs">
+        {t("Target")} {reported(target)} · {t("Worker")} #{call.worker_id} · {t("Intent")} #{call.intent_id} ·{" "}
+        {t("Expires at")} {call.expires_at}
+      </p>
+      <pre className="whitespace-pre-wrap rounded-lg bg-muted p-2 text-xs">
+        {JSON.stringify(call.arguments, null, 2)}
+      </pre>
+      <div className="flex gap-2">
+        <Button
+          size="sm"
+          disabled={busy || !target || call.tool !== "echo" || !call.arguments?.message}
+          onClick={() => void decide("approve")}
+        >
+          {t("Approve")}
+        </Button>
+        <Button size="sm" variant="destructive" disabled={busy} onClick={() => void decide("deny")}>
+          {t("Deny")}
+        </Button>
+      </div>
+    </section>
   );
 }
 
-export function ExternalSessions({ task, refresh, stale }: { task: Task; refresh: () => void; stale?: boolean }) {
-  const snapshot = stale ? undefined : task.external;
+type PanelProps = {
+  task: Task;
+  snapshot?: ExternalHarness;
+  activity?: ExternalEvent[];
+  refresh: (error?: string) => void;
+};
+
+export function ExternalPanel({ task, snapshot, activity, refresh }: PanelProps) {
   const controller = snapshot?.controller;
   const fields = [
     [t("External harness"), reported(controller?.harness)],
     [t("Version"), reported(controller?.version)],
+    [t("Controller ID"), reported(snapshot?.controller_id || undefined)],
+    [t("Valid lease"), reported(snapshot?.lease_valid)],
+    [t("Expires at"), reported(snapshot?.lease_epoch ? snapshot.expires_at : undefined)],
+    [t("Task active"), reported(snapshot?.active)],
     [t("Connected"), reported(controller?.connected)],
     [t("Active loop"), reported(controller?.loop_active)],
     [t("Session ID"), reported(controller?.session_id)],
     [t("Reported model"), reported(controller?.model)],
-    [t("Access source"), reported(controller?.access_source)],
-    [t("Target"), reported(snapshot?.target)],
-    [t("Authorized scope"), reported(snapshot?.scope)],
-    [t("Network target gate"), reported(stale ? undefined : task.target_gate)],
-    [t("Turbo"), reported(stale ? undefined : task.turbo)],
-    ["Sandbox", reported(snapshot?.sandbox)],
-    ["Egress", reported(snapshot?.egress)],
+    [t("Access source"), reported(controller?.model_source)],
+    [t("Authorized scope"), reported(snapshot?.lease_valid === false ? undefined : snapshot?.scope?.join(", "))],
+    [t("Calls remaining"), reported(snapshot?.calls_remaining)],
+    [t("Network target gate"), reported(task.target_gate)],
+    [t("Turbo"), reported(task.turbo)],
+    ["Sandbox", reported(task.sandbox_required ? t("Required") : undefined)],
   ];
-
+  const intents = records(snapshot?.intents);
+  const calls = records(snapshot?.calls);
+  const instructions = records(snapshot?.instructions);
   return (
     <div className="grid min-w-0 gap-4 text-sm">
+      {(calls ?? [])
+        .filter((c) => c.status === "pending_approval")
+        .map((call) => (
+          <PendingCall
+            key={call.call_id}
+            id={task.id}
+            call={call}
+            target={intents?.find((i) => i.intent_id === call.intent_id && i.worker_id === call.worker_id)?.target}
+            refresh={refresh}
+          />
+        ))}
       <div className="grid gap-4 xl:grid-cols-[3fr_2fr]">
-        <section className="rounded-xl border p-4">
+        <section className="min-w-0 rounded-xl border p-4">
           <h2 className="mb-3 font-medium">{t("External harness")}</h2>
           <dl className="grid grid-cols-2 gap-3 md:grid-cols-3">
             {fields.map(([label, value]) => (
               <div key={label}>
-                <dt className="text-xs text-muted-foreground">{label}</dt>
+                <dt className="text-muted-foreground text-xs">{label}</dt>
                 <dd className="wrap-anywhere">{value}</dd>
               </div>
             ))}
           </dl>
         </section>
-        <InstructionForm task={task} refresh={refresh} />
+        <div className="grid min-w-0 gap-4">
+          {!MOCK && <ExternalCredential key={task.id} id={task.id} state={snapshot} refresh={refresh} />}
+          <InstructionForm task={task} refresh={refresh} unavailable={!snapshot} />
+        </div>
       </div>
       <Records
         title={t("Instruction queue")}
         headers={["ID", t("State"), t("Instruction")]}
-        rows={snapshot?.instructions?.map(({ id, state, text }) => ({ id, cells: [id, state, text] }))}
+        rows={instructions?.map((m) => ({
+          id: m.instruction_id,
+          cells: [m.instruction_id, binaryState(m.acked, t("Acknowledged"), t("Waiting for harness")), m.text],
+        }))}
       />
       <Records
         title={t("Workers")}
         headers={[t("Worker"), t("State"), t("Intent"), t("Session ID"), t("Reported model")]}
-        rows={snapshot?.workers?.map((w) => ({ id: w.id, cells: [w.id, w.state, w.intent_id, w.session_id, w.model] }))}
+        rows={intents?.flatMap((i) =>
+          i.worker_id
+            ? [
+                {
+                  id: i.worker_id,
+                  cells: [
+                    i.worker_id,
+                    binaryState(i.closed, t("Closed"), t("Open")),
+                    i.intent_id,
+                    i.session_id,
+                    i.model,
+                  ],
+                },
+              ]
+            : [],
+        )}
       />
       <Records
         title={t("Calls")}
-        headers={["ID", t("State"), t("Tool"), t("Worker"), t("Intent"), t("Evidence")]}
-        rows={snapshot?.calls?.map((c) => ({
-          id: c.id,
-          cells: [c.id, c.state, c.tool, c.worker_id, c.intent_id, c.evidence_id],
+        headers={[
+          "ID",
+          t("State"),
+          t("Tool"),
+          t("Worker"),
+          t("Intent"),
+          t("Arguments"),
+          t("Actions"),
+          t("Account"),
+          t("Untrusted output"),
+          t("Evidence"),
+        ]}
+        rows={calls
+          ?.slice()
+          .reverse()
+          .map((c) => ({
+            id: c.call_id,
+            cells: [
+              c.call_id,
+              c.status,
+              c.tool,
+              c.worker_id,
+              c.intent_id,
+              JSON.stringify(c.arguments),
+              c.decision,
+              c.operator,
+              c.result?.message,
+              c.evidence_id,
+            ],
+          }))}
+      />
+      <Records
+        title={t("Intents")}
+        headers={["ID", t("Target"), t("Description"), t("Session ID"), t("Source")]}
+        rows={intents?.map((i) => ({
+          id: i.intent_id,
+          cells: [i.intent_id, i.target, i.purpose, i.session_id, i.source_id],
         }))}
       />
-      <ExternalHistory taskId={task.id} />
+      <Records
+        title={t("Activity feed")}
+        headers={[
+          "ID",
+          t("Time"),
+          t("State"),
+          t("Controller ID"),
+          t("Session ID"),
+          t("Reported model"),
+          t("Worker"),
+          t("Intent"),
+          t("Calls"),
+          t("Instruction"),
+          t("Evidence"),
+        ]}
+        rows={activity
+          ?.slice()
+          .reverse()
+          .map((e) => ({
+            id: e.cursor,
+            cells: [
+              e.cursor,
+              e.at,
+              e.kind,
+              e.controller_id,
+              e.session_id,
+              e.reported_model,
+              e.worker_id,
+              e.intent_id,
+              e.call_id,
+              e.instruction_id,
+              e.evidence_id,
+            ],
+          }))}
+      />
     </div>
+  );
+}
+
+// TaskDetail is keyed by task ID. Restart reads after a write so a slower,
+// pre-decision poll cannot restore stale approval controls.
+export function ExternalSessions({ task, stale }: { task: Task; stale?: boolean }) {
+  const [snapshot, setSnapshot] = React.useState<ExternalHarness>();
+  const [activity, setActivity] = React.useState<ExternalEvent[]>();
+  const [loadError, setLoadError] = React.useState("");
+  const [actionError, setActionError] = React.useState("");
+  const reload = React.useRef<() => void>(undefined);
+
+  function refresh(error = "") {
+    setSnapshot(undefined);
+    setActionError(error);
+    reload.current?.();
+  }
+
+  React.useEffect(() => {
+    let cursor = 0;
+    let events: ExternalEvent[] = [];
+    let pending: AbortController | undefined;
+    async function load() {
+      if (pending) return;
+      pending = new AbortController();
+      const { signal } = pending;
+      try {
+        const state = await api.externalState(task.id, signal);
+        if (signal.aborted) return;
+        setSnapshot(state);
+        setLoadError("");
+      } catch (error) {
+        if (signal.aborted) return;
+        setSnapshot(undefined);
+        setActivity(undefined);
+        setLoadError(t("Load failed: {error}", { error: (error as Error).message }));
+        pending = undefined;
+        return;
+      }
+      try {
+        // Catch up a bounded ledger one page at a time, then poll just the delta.
+        while (!signal.aborted) {
+          const page = await api.externalActivity(task.id, cursor, signal);
+          if (signal.aborted) return;
+          const batch = page.events ?? [];
+          if (page.next_cursor <= cursor) break;
+          cursor = page.next_cursor;
+          events = [...events, ...batch].slice(-100);
+          if (batch.length < 100) break;
+        }
+        setActivity(events);
+      } catch {
+        if (!signal.aborted) setActivity(undefined);
+      } finally {
+        if (!signal.aborted) pending = undefined;
+      }
+    }
+    reload.current = () => {
+      pending?.abort();
+      pending = undefined;
+      void load();
+    };
+    void load();
+    const stop = setVisibleInterval(load, 5000);
+    return () => {
+      reload.current = undefined;
+      pending?.abort();
+      stop();
+    };
+  }, [task.id]);
+
+  return (
+    <>
+      {loadError && (
+        <p role="alert" className="mb-3 text-destructive">
+          {loadError}
+        </p>
+      )}
+      {actionError && (
+        <p role="alert" className="mb-3 text-destructive">
+          {actionError}
+        </p>
+      )}
+      <ExternalPanel
+        task={task}
+        snapshot={stale ? undefined : snapshot}
+        activity={stale || !snapshot ? undefined : activity}
+        refresh={refresh}
+      />
+    </>
   );
 }
