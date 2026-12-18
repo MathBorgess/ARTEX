@@ -219,6 +219,9 @@ func (r *taskLLMRuntime) currentFor(ctx context.Context) (taskLLMSelection, erro
 	if pt == nil {
 		return taskLLMSelection{}, fmt.Errorf("task %s not found", r.taskID)
 	}
+	if pt.ControlMode != db.ControlModeInternal {
+		return taskLLMSelection{}, db.ErrExternalLLM
+	}
 	r.s.syncTaskLLMState(pt)
 	t, _ := r.s.m.Task(r.taskID)
 	sel := taskLLMSelection{task: t, revision: pt.LLMChainRevision}
@@ -802,7 +805,7 @@ func (s *Server) globalProviderWithProfile() (llm.Provider, agent.Config, int64,
 // the task chain, then global. An exhausted chain is a hard stop for unbound
 // roles rather than a silent fall through to global — same as current().
 func (s *Server) taskRuntimeAvailable(t *Task, agentKeys ...string) bool {
-	if t == nil || len(agentKeys) == 0 {
+	if !t.internalControl() || len(agentKeys) == 0 {
 		return false
 	}
 	state := t.llmStateSnapshot()

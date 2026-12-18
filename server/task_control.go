@@ -160,13 +160,19 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 		if err != nil {
 			return out, err
 		}
-		if s.engine.beginTaskOperation(t.ID) {
+		if t.internalControl() && s.engine.beginTaskOperation(t.ID) {
 			s.engine.ResumePlanning(t)
 			s.engine.decInflight(t.ID)
 		}
 		out.Queued = queued
 		out.Status = map[bool]string{true: "queued", false: "running"}[queued]
+		if !t.internalControl() {
+			out.Status = s.resolvedTaskStatus(t)
+		}
 	case "resume_planning":
+		if !t.internalControl() {
+			return out, db.ErrExternalLLM
+		}
 		// A paused task takes the full resume, which clears the planner
 		// recovery state as well. Otherwise only planning is resumed.
 		if t.lifecycleSnapshot().Paused {
