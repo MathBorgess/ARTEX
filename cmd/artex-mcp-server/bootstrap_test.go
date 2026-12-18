@@ -50,6 +50,8 @@ func TestBootstrapStdio(t *testing.T) {
 		status                    int
 	}{
 		{"GET /api/health", "", "", `{"ok":true}`, 200},
+		{"GET /api/ready", "", "", `{"ready":true}`, 200},
+		{"GET /", "", "", `<html>ARTEX</html>`, 200},
 		{"GET /api/external/capabilities", operatorToken, "", `{"control_mode":"external","broker_protocol":1}`, 200},
 		{"POST /api/tasks", operatorToken, createBody, createdTask[:len(createdTask)-1] + `,"private":"` + operatorToken + `"}`, 201},
 		{"POST /api/tasks/12/external/credentials", operatorToken, "{}", issued, 200},
@@ -80,6 +82,9 @@ func TestBootstrapStdio(t *testing.T) {
 			}
 		} else if r.Body != nil {
 			t.Error("unexpected body")
+		}
+		if step.route == "GET /" {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		}
 		w.WriteHeader(step.status)
 		io.WriteString(w, step.reply)
@@ -125,7 +130,7 @@ func TestBootstrapStdio(t *testing.T) {
 		name, args, want string
 		failure          bool
 	}{
-		{"preflight", "{}", "ok", false},
+		{"preflight", "{}", `"postgresql":"ready"`, false},
 		{"controller_attach", attachArgs, "no scoped credential", true},
 		{"task_create", createArgs, `"task_id":"12","control_mode":"external","paired":true`, false},
 		{"controller_attach", strings.Replace(attachArgs, "12", "13", 1), "no scoped credential", true},

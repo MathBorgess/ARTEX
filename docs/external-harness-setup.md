@@ -7,9 +7,13 @@ panel instructions; an idle client is never awakened by the server.
 
 ## Prepare ARTEX
 
-1. Start ARTEX with a healthy **required** sandbox. Follow the normal ARTEX
-   startup instructions for your host. The MCP server connects to that
-   instance; it does not start another ARTEX process or a container VM.
+1. Start ARTEX with a healthy **required** sandbox. Follow the
+   [installation guide](../INSTALL.md#option-2-docker-compose-manual) and the
+   container-runtime policy for your host. The Compose stack starts
+   PostgreSQL, the ARTEX API and web panel, and the sandbox runner. On hosts
+   using Colima, follow the host's on-demand procedure before Compose. The MCP
+   server connects to that instance; it cannot start ARTEX, Compose, Colima or
+   PostgreSQL.
 2. Build the MCP adapter from this checkout:
 
    ```sh
@@ -76,15 +80,30 @@ adapter process. See [the MCP adapter contract](../cmd/artex-mcp-server/README.m
 
 ## Drive the workers
 
-1. Call `artex_external_preflight`, then
+1. Call `artex_external_preflight`. It reads public `/api/health`,
+   `/api/ready` and the web root without a token. It returns normalized API,
+   PostgreSQL and `panel_http` states, `panel_url`, `panel_verified=false`, an
+   installation guide and a `next_action`. `panel_http=html_served` only proves
+   that HTML is served, not that the dashboard works in a browser. If the API
+   is unavailable, tell the operator which stack
+   components need to be started using the host's documented procedure, then
+   repeat preflight. If PostgreSQL is unavailable, repair it before proceeding.
+   An unknown state requires inspection; do not infer readiness from an HTTP
+   health response. The configured panel URL is a location to open, not proof
+   that the web UI or sandbox runner works. If panel HTML is unavailable,
+   repair the frontend before relying on its approval flow.
+2. Once the API is healthy, PostgreSQL ready and panel HTML served, call
    `artex_external_controller_attach` with the task ID, harness name and a
-   stable reasoning `session_id`. Record the returned `controller_id` and
-   `lease_epoch`.
-2. Read `artex_external_task_state`, create an intent and open its worker with
+   stable reasoning `session_id`. Record `controller_id` and `lease_epoch`.
+   Show the user the exact task link in `adapter.panel_url` from this receipt.
+   It is available before any worker tool call. The operator can open the
+   panel to follow Sessions, Graph, Broadcast and approvals while the harness
+   continues.
+3. Read `artex_external_task_state`, create an intent and open its worker with
    that same reasoning session ID. Read `artex_external_worker_tools` for the
    worker's current names and input schemas. State returns at most eight
    intents and calls per page; follow its two `next_*_cursor` fields.
-3. Choose one tool and its complete arguments in the harness. Submit it with
+4. Choose one tool and its complete arguments in the harness. Submit it with
    a unique `request_key`. A submission receipt is an accepted proposal, not
    evidence of execution. An operator decides pending approvals in the panel.
    Read `artex_external_call_status` by call ID or request key until a terminal
@@ -92,10 +111,14 @@ adapter process. See [the MCP adapter contract](../cmd/artex-mcp-server/README.m
    A second reasoning session can open a second worker on another intent.
    Each worker's calls are serial; the two workers can have separate calls in
    flight. An `unknown` effect blocks new calls for the whole task.
-4. Read `artex_external_activity` or `artex_external_visual_state` for the
-   event cursor, timeline and panel link. The panel's Sessions, Graph and
-   Broadcast views use the task's recorded state. Poll and acknowledge panel
-   instructions from an **active** harness loop.
+5. Read `artex_external_activity` or `artex_external_visual_state` for the
+   event cursor and timeline. The latter repeats the task panel link. Poll and
+   acknowledge panel instructions from an **active** harness loop.
+
+Preflight does not probe the runner, the panel's frontend, task authorization
+or the external model. A successful attach establishes its lease; opening a
+worker and reading its live catalog is the first scoped runner check. If it
+fails, stop and inspect the sandbox and task state before submitting calls.
 
 The external task never starts ARTEX's internal planner or worker LLM loop.
 The harness's own native tools remain outside ARTEX's broker and audit trail;
