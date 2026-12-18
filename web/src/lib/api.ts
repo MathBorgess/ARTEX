@@ -9,7 +9,7 @@ import { ApiError, apiFetch, errorMessage, getToken } from "@/lib/api-fetch";
 import { clearSession } from "@/lib/auth";
 import type { ChatMention } from "@/lib/chat-mentions";
 import { MOCK } from "@/lib/mock/enabled";
-import { mockHandle } from "@/lib/mock/handler";
+import { mockHandle, queueMockInstruction } from "@/lib/mock/handler";
 import { SSEStream } from "@/lib/sse";
 import type {
   ActiveFindingRetest,
@@ -112,6 +112,7 @@ import type {
   TaskEgressGrant,
   TaskGoal,
   TaskLLMResolutions,
+  TaskMode,
   TaskNode,
   TaskScopeRow,
   TaskTemplate,
@@ -426,6 +427,40 @@ export const api = {
       tasks: arr(r.tasks),
       active: r.active ?? "",
     })),
+  // GET /tasks/:id supplies control_mode and the optional external snapshot.
+  // Keep demo writes local, even if a caller bypasses the disabled UI.
+  createExternalDemo: async (input: {
+    name: string;
+    target: string;
+    scope: string;
+    goal: string;
+    taskMode: TaskMode;
+    coverageEnabled: boolean;
+    coverageProfile: CoverageProfile;
+  }) => {
+    if (!MOCK) throw new Error(t("Available in mock mode only."));
+    if (!input.target.trim() || !input.scope.trim() || !input.goal.trim()) {
+      throw new Error(t("Enter a target, authorized scope and goal."));
+    }
+    const demo = {
+      control_mode: "external",
+      name: input.name.trim(),
+      description: input.target.trim(),
+      target: input.target.trim(),
+      scope: input.scope.trim(),
+      goal: input.goal.trim(),
+      task_mode: input.taskMode,
+      coverage_enabled: input.coverageEnabled,
+      coverage_profile: input.taskMode === "coverage" ? input.coverageProfile : undefined,
+      target_gate: true,
+      turbo: false,
+    };
+    return mockHandle<Task>("POST", "/tasks", JSON.stringify(demo));
+  },
+  queueDemoInstruction: async (id: string, text: string) => {
+    if (!MOCK) throw new Error(t("Available in mock mode only."));
+    return queueMockInstruction(id, text);
+  },
   task: (id: string) => get<Task>(`/tasks/${encodeURIComponent(id)}`),
   createTask: (input: {
     name?: string;

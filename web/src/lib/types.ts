@@ -6,7 +6,38 @@ export type EngineMode = "exploring" | "paused" | "stalled" | "idle";
 export type TaskMode = "goal" | "coverage";
 export type CoverageProfile = "web_api" | "auth_access" | "recon_surface" | "android_apk";
 
+export type ControlMode = "internal" | "external";
+
+// A snapshot reported by the broker. A connection does not imply an active inference loop.
+export interface ExternalHarness {
+  controller?: {
+    harness?: string;
+    version?: string;
+    session_id?: string;
+    model?: string;
+    access_source?: string;
+    connected?: boolean;
+    loop_active?: boolean;
+  };
+  target?: string;
+  scope?: string;
+  sandbox?: string;
+  egress?: string;
+  workers?: { id: string; session_id?: string; intent_id?: string; state?: string; model?: string }[];
+  calls?: {
+    id: string;
+    worker_id?: string;
+    intent_id?: string;
+    tool?: string;
+    state?: string;
+    evidence_id?: string;
+  }[];
+  instructions?: { id: string; text: string; state: string }[];
+}
+
 export interface Task {
+  control_mode?: ControlMode;
+  external?: ExternalHarness;
   id: string;
   name?: string; // optional task name; empty/absent = untitled, display falls back to the description
   category_id?: number;
