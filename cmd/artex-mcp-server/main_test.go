@@ -10,6 +10,28 @@ import (
 	"testing"
 )
 
+// Exercise http.Client (including its redirect policy) without a listening socket.
+type fakeHTTP struct{ http.Handler }
+
+func (f fakeHTTP) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Body != nil {
+		defer r.Body.Close()
+	}
+	w := httptest.NewRecorder()
+	f.ServeHTTP(w, r)
+	return w.Result(), nil
+}
+
+func fakeClient(t *testing.T, token string, handler http.HandlerFunc) *apiClient {
+	t.Helper()
+	c, err := newAPIClient("https://artex.invalid", token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.http.Transport = fakeHTTP{handler}
+	return c
+}
+
 func TestNewAPIClientValidation(t *testing.T) {
 	for _, bad := range []string{
 		"",
@@ -34,7 +56,7 @@ func TestNewAPIClientValidation(t *testing.T) {
 
 func TestAPIClientRefusesRedirectsAndRedactsToken(t *testing.T) {
 	const secret = "artex-jwt-super-secret-value"
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	c := fakeClient(t, secret, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/redirect":
 			http.Redirect(w, r, "http://evil.invalid/steal", http.StatusFound)
@@ -42,17 +64,11 @@ func TestAPIClientRefusesRedirectsAndRedactsToken(t *testing.T) {
 			w.WriteHeader(http.StatusInternalServerError)
 			_, _ = w.Write([]byte("echoed " + secret + " postgres://u:pw@db/artex"))
 		}
-	}))
-	defer ts.Close()
-
-	c, err := newAPIClient(ts.URL, secret)
-	if err != nil {
-		t.Fatal(err)
-	}
+	})
 	if _, err := c.do(context.Background(), http.MethodGet, "/api/redirect", nil); err == nil || !strings.Contains(err.Error(), "redirect") {
 		t.Fatalf("expected redirect refusal, got %v", err)
 	}
-	_, err = c.do(context.Background(), http.MethodGet, "/api/fail", nil)
+	_, err := c.do(context.Background(), http.MethodGet, "/api/fail", nil)
 	if err == nil {
 		t.Fatal("expected HTTP 500 error")
 	}
@@ -65,7 +81,7 @@ func TestMCPStdioServeFullProtocolAndTools(t *testing.T) {
 	const token = "bearer-test-token-123"
 	var seenAuth []string
 	var seenPaths []string
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	client := fakeClient(t, token, func(w http.ResponseWriter, r *http.Request) {
 		seenAuth = append(seenAuth, r.Header.Get("Authorization"))
 		seenPaths = append(seenPaths, r.Method+" "+r.URL.RequestURI())
 		w.Header().Set("Content-Type", "application/json")
@@ -93,13 +109,7 @@ func TestMCPStdioServeFullProtocolAndTools(t *testing.T) {
 			w.WriteHeader(http.StatusNotFound)
 			_, _ = w.Write([]byte(`{"error":"not found"}`))
 		}
-	}))
-	defer ts.Close()
-
-	client, err := newAPIClient(ts.URL, token)
-	if err != nil {
-		t.Fatal(err)
-	}
+	})
 	srv := newMCPServer(client)
 
 	requests := strings.Join([]string{
