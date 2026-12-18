@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -326,6 +327,17 @@ func TestExternalHarnessStdioToPanelWithInertMCP(t *testing.T) {
 			t.Fatal("operator approval exposed to controller")
 		}
 	}
+	if os.Getenv("ARTEX_CODEX_SMOKE") == "1" {
+		for _, want := range []string{"artex_external_worker_tools", "artex_external_call_submit", "artex_external_call_status"} {
+			found := false
+			for _, tool := range tools {
+				found = found || tool.(map[string]any)["name"] == want
+			}
+			if !found {
+				t.Fatalf("Codex preflight: adapter omitted %s", want)
+			}
+		}
+	}
 	attach := client.tool("controller_attach", map[string]any{"task_id": taskID, "harness": "stdio-fixture", "session_id": "root"})
 	lease := map[string]any{"task_id": taskID, "controller_id": externalStdioID(t, attach, "controller_id"), "lease_epoch": externalStdioID(t, attach, "lease_epoch")}
 	intentArgs := map[string]any{"task_id": taskID, "controller_id": lease["controller_id"], "lease_epoch": lease["lease_epoch"], "session_id": "child", "purpose": "read inert fixture", "target": "lab.invalid"}
@@ -416,4 +428,145 @@ func TestExternalHarnessStdioToPanelWithInertMCP(t *testing.T) {
 	if !foundEdge {
 		t.Fatalf("visual graph lost call ID: %#v", graph)
 	}
+	if os.Getenv("ARTEX_CODEX_SMOKE") == "1" {
+		externalCodexHarnessSmoke(t, binary, httpServer.URL, panel, taskID, token, operator, lease, intentID, workerID)
+	}
+}
+
+// Run with ARTEX_CODEX_SMOKE=1 and a dedicated ARTEX_PG_DSN to exercise a
+// real harness model. The regular E2E test stays deterministic and offline.
+// Codex sees only the scoped ARTEX token through its temporary environment;
+// neither the token nor MCP settings are written to Codex's global config.
+func externalCodexHarnessSmoke(t *testing.T, adapter, baseURL, panel, taskID, token, operator string, lease map[string]any, intentID, workerID string) {
+	t.Helper()
+	codex, err := exec.LookPath("codex")
+	if err != nil {
+		t.Fatalf("ARTEX_CODEX_SMOKE requires Codex CLI: %v", err)
+	}
+	version, err := exec.Command(codex, "--version").Output()
+	if err != nil {
+		t.Fatalf("Codex CLI version: %v", err)
+	}
+	model := os.Getenv("ARTEX_CODEX_SMOKE_MODEL")
+	if model == "" {
+		model = "gpt-6-sol"
+	}
+	t.Logf("Codex harness: %s; requested model: %s", strings.TrimSpace(string(version)), model)
+	commandConfig := "mcp_servers.artex.command=" + strconv.Quote(adapter)
+	const envConfig = `mcp_servers.artex.env_vars=["ARTEX_URL","ARTEX_EXTERNAL_TOKEN"]`
+	// Codex's stdio launcher filters inherited variables. Confirm that the
+	// temporary override names the adapter and explicitly forwards both values.
+	preflight := exec.Command(codex, "mcp", "get", "artex", "--json", "-c", commandConfig, "-c", envConfig, "-c", "mcp_servers.artex.required=true")
+	configuration, err := preflight.Output()
+	if err != nil || bytes.Contains(configuration, []byte(token)) {
+		t.Fatalf("Codex MCP configuration preflight failed: %v", err)
+	}
+	var configured struct {
+		Enabled   bool `json:"enabled"`
+		Transport struct {
+			Command string   `json:"command"`
+			EnvVars []string `json:"env_vars"`
+		} `json:"transport"`
+	}
+	if json.Unmarshal(configuration, &configured) != nil || !configured.Enabled || configured.Transport.Command != adapter ||
+		!slices.Contains(configured.Transport.EnvVars, "ARTEX_URL") || !slices.Contains(configured.Transport.EnvVars, "ARTEX_EXTERNAL_TOKEN") {
+		t.Fatalf("Codex MCP configuration does not expose the fixture adapter: %s", configuration)
+	}
+
+	const requestKey = "codex-smoke-echo-1"
+	const message = "codex-fixture"
+	prompt := fmt.Sprintf(`Use only the ARTEX MCP server named artex. This is a synthetic, offline fixture. Do not use shell commands, web access, other MCP servers, or any real target.
+
+Task ID: %s
+Controller ID: %s
+Lease epoch: %s
+Intent ID: %s
+Worker ID: %s
+
+Call artex_external_worker_tools to inspect the worker catalog. Choose the inert echo tool from that catalog. Call artex_external_call_submit with request_key %q, tool echo, and arguments {"message":%q}, using the IDs above. This call requires operator approval; the test fixture will approve it. Poll artex_external_call_status by request_key until the status is succeeded and the receipt has an evidence_id. In your final message, report only the call_id, evidence_id, status and echoed message.`, taskID, lease["controller_id"], lease["lease_epoch"], intentID, workerID, requestKey, message)
+	// Keep the harness out of the repository so its own project instructions do
+	// not introduce unrelated tools or tasks. The MCP adapter is the only peer.
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, codex, "--no-daemon", "exec", "--ephemeral", "--ignore-user-config", "--skip-git-repo-check", "--sandbox", "read-only", "--json", "-C", t.TempDir(), "-m", model,
+		"-c", `approval_policy="never"`,
+		"-c", commandConfig,
+		"-c", envConfig,
+		"-c", `mcp_servers.artex.tools.artex_external_call_submit.approval_mode="approve"`,
+		"-c", "mcp_servers.artex.required=true", prompt)
+	for _, entry := range os.Environ() {
+		if !strings.HasPrefix(entry, "ARTEX_TOKEN=") && !strings.HasPrefix(entry, "ARTEX_EXTERNAL_TOKEN=") && !strings.HasPrefix(entry, "ARTEX_EXTERNAL_MODE=") && !strings.HasPrefix(entry, "ARTEX_URL=") {
+			cmd.Env = append(cmd.Env, entry)
+		}
+	}
+	cmd.Env = append(cmd.Env, "ARTEX_URL="+baseURL, "ARTEX_EXTERNAL_TOKEN="+token)
+	var output bytes.Buffer
+	cmd.Stdout = &output
+	cmd.Stderr = &output
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start Codex harness: %v", err)
+	}
+	finished := make(chan error, 1)
+	go func() { finished <- cmd.Wait() }()
+
+	client := &http.Client{Timeout: 3 * time.Second}
+	approved := false
+	for {
+		select {
+		case runErr := <-finished:
+			if bytes.Contains(output.Bytes(), []byte(token)) {
+				t.Fatal("Codex output exposed the scoped ARTEX credential")
+			}
+			if runErr != nil {
+				t.Fatalf("Codex harness failed: %v\n%s", runErr, truncateCodexOutput(output.String()))
+			}
+			if !approved {
+				t.Fatalf("Codex harness exited without submitting echo for approval:\n%s", truncateCodexOutput(output.String()))
+			}
+			state := externalStdioJSON(t, client, operator, "GET", panel+"/state", "", 200)
+			for _, raw := range state["calls"].([]any) {
+				call := raw.(map[string]any)
+				if call["request_key"] != requestKey {
+					continue
+				}
+				result, _ := call["result"].(map[string]any)
+				if call["tool"] != "echo" || call["status"] != "succeeded" || call["evidence_id"] == "" || result["message"] != message {
+					t.Fatalf("Codex call lacks verified echo receipt: %#v", call)
+				}
+				if !strings.Contains(output.String(), "artex_external_call_submit") || !strings.Contains(output.String(), "artex_external_call_status") {
+					t.Fatalf("Codex trace lacks MCP submit/status calls:\n%s", truncateCodexOutput(output.String()))
+				}
+				t.Logf("Codex MCP echo succeeded: call_id=%v evidence_id=%v status=%v", call["call_id"], call["evidence_id"], call["status"])
+				return
+			}
+			t.Fatalf("Codex echo receipt absent from operator panel: %#v", state["calls"])
+		case <-ctx.Done():
+			<-finished
+			if bytes.Contains(output.Bytes(), []byte(token)) {
+				t.Fatal("Codex output exposed the scoped ARTEX credential")
+			}
+			t.Fatalf("Codex harness timed out: %v\n%s", ctx.Err(), truncateCodexOutput(output.String()))
+		case <-time.After(200 * time.Millisecond):
+			if approved {
+				continue
+			}
+			state := externalStdioJSON(t, client, operator, "GET", panel+"/state", "", 200)
+			for _, raw := range state["calls"].([]any) {
+				call := raw.(map[string]any)
+				if call["request_key"] == requestKey && call["status"] == "pending_approval" && call["tool"] == "echo" {
+					callID := externalStdioID(t, call, "call_id")
+					_ = externalStdioJSON(t, client, operator, "POST", panel+"/calls/"+callID+"/decision", `{"decision":"approve"}`, 202)
+					approved = true
+					break
+				}
+			}
+		}
+	}
+}
+
+func truncateCodexOutput(out string) string {
+	if len(out) > 4000 {
+		return out[:2000] + "\n... output truncated ...\n" + out[len(out)-2000:]
+	}
+	return out
 }
