@@ -38,8 +38,8 @@ func TestExternalCatalogFitsTwentyFiveMCPAndNativeReads(t *testing.T) {
 	if err := json.Unmarshal([]byte(raw), &catalog); err != nil {
 		t.Fatal(err)
 	}
-	if len(catalog.Tools) != 34 || catalog.OmittedCount != 0 || catalog.Truncated || len(raw) <= 32<<10 {
-		t.Fatalf("25 MCP + 6 native + 3 builtins not all visible: count=%d omitted=%d truncated=%v bytes=%d", len(catalog.Tools), catalog.OmittedCount, catalog.Truncated, len(raw))
+	if len(catalog.Tools) != 3+25+len(externalNativeNames) || catalog.OmittedCount != 0 || catalog.Truncated || len(raw) <= 32<<10 {
+		t.Fatalf("25 MCP + native tools + 3 builtins not all visible: count=%d omitted=%d truncated=%v bytes=%d", len(catalog.Tools), catalog.OmittedCount, catalog.Truncated, len(raw))
 	}
 	seen := make(map[string]bool, len(catalog.Tools))
 	for _, tool := range catalog.Tools {

@@ -27,6 +27,7 @@ const (
 var externalNativeNames = map[string]bool{
 	"list_findings": true, "list_assets": true, "search_all_worker_traces": true,
 	"get_worker_trace": true, "node_detail": true, "task_brief": true,
+	"record_fact": true, "report_finding": true, "record_coverage": true,
 }
 
 // Comparable across JSONB round trips. None of the admitted fields may be
@@ -255,10 +256,22 @@ func (w *Worker) mcpTool(ctx context.Context, name string) (actool.CoreTool, fun
 		}
 		return nil, nil
 	}
+	var match actool.CoreTool
 	for _, t := range tools {
 		if t != nil && t.Name() == name {
-			return t, cleanup
+			if match != nil {
+				// A full MCP name must identify one server handler. Two visible
+				// servers can collide when their names contain separators.
+				if cleanup != nil {
+					cleanup()
+				}
+				return nil, nil
+			}
+			match = t
 		}
+	}
+	if match != nil {
+		return match, cleanup
 	}
 	if cleanup != nil {
 		cleanup()
@@ -337,9 +350,19 @@ func (b *Broker) catalog(ctx context.Context, id int64, intentID int64, target s
 			defer cleanup()
 		}
 		if err == nil {
+			counts := make(map[string]int, len(tools))
+			for _, t := range tools {
+				if t != nil {
+					counts[t.Name()]++
+				}
+			}
 			for _, t := range tools {
 				if t != nil && strings.HasPrefix(t.Name(), "mcp__") && len(t.Name()) <= 128 &&
 					!w.Scope.Interceptor.IsToolEnabled(t.Name()) {
+					if counts[t.Name()] != 1 {
+						omit(t.Name())
+						continue
+					}
 					add(toolSpec{Name: t.Name(), Description: t.Description(), Schema: t.InputSchema()})
 				}
 			}
