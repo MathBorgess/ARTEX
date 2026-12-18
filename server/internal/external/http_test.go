@@ -194,26 +194,26 @@ func TestHTTPRoundTrip(t *testing.T) {
 	}
 }
 
-func TestPollingWhilePausedPreservesPendingApproval(t *testing.T) {
-	f := setup(t)
-	id := f.submit()
-	f.m.Lock()
-	f.m.task.Active = false
-	f.m.task.Paused = true
-	f.m.Unlock()
-	f.get("/state")
-	if got := field[string](t, f.status(), "status"); got != pending {
-		t.Fatalf("poll changed pending status while paused: %s", got)
-	}
-	f.m.Lock()
-	f.m.task.Active = true
-	f.m.task.Paused = false
-	f.m.Unlock()
-	if got := field[string](t, f.status(), "status"); got != pending {
-		t.Fatalf("pending approval did not survive resume: %s", got)
-	}
-	if id == 0 || f.hits.Load() != 0 {
-		t.Fatal("paused polling executed a call")
+func TestPauseInvalidatesPendingRegardlessOfPolling(t *testing.T) {
+	for _, pollDuringPause := range []bool{false, true} {
+		f := setup(t)
+		f.submit()
+		f.m.Lock()
+		f.m.task.Active = false
+		f.m.task.UpdatedAt = time.Now().UTC()
+		f.m.Unlock()
+		if pollDuringPause {
+			f.get("/state")
+		}
+		f.m.Lock()
+		f.m.task.Active = true
+		f.m.Unlock()
+		if got := field[string](t, f.status(), "status"); got != "expired" {
+			t.Fatalf("poll=%v: pending call after pause: %s", pollDuringPause, got)
+		}
+		if f.hits.Load() != 0 {
+			t.Fatal("paused polling executed a call")
+		}
 	}
 }
 

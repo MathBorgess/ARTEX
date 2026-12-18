@@ -12,11 +12,11 @@ import (
 )
 
 type task struct {
-	ID     int64
-	Active bool
-	Paused bool
-	Scope  map[string]bool
-	Now    time.Time
+	ID        int64
+	Active    bool
+	Scope     map[string]bool
+	Now       time.Time
+	UpdatedAt time.Time
 }
 
 // A transaction holds the task row through the ledger and activity writes.
@@ -39,11 +39,11 @@ func (p postgres) update(ctx context.Context, id int64, fn func(task, *ledger) e
 	t := task{ID: id, Scope: map[string]bool{}}
 	var exp int64
 	var mode string
-	err = tx.QueryRowContext(ctx, `SELECT exploration_id, control_mode,
+	var deadline sql.NullTime
+	err = tx.QueryRowContext(ctx, `SELECT exploration_id, control_mode, updated_at, deadline_at,
    status IN ('created','running') AND NOT paused AND NOT queued
-   AND target_gate AND NOT target_gate_opt_out AND NOT turbo AND (deadline_at IS NULL OR deadline_at > clock_timestamp()),
-   status IN ('created','running') AND paused AND NOT queued
-   FROM tasks WHERE id=$1 AND deleted_at IS NULL AND archived_at IS NULL FOR UPDATE`, id).Scan(&exp, &mode, &t.Active, &t.Paused)
+   AND target_gate AND NOT target_gate_opt_out AND NOT turbo
+   FROM tasks WHERE id=$1 AND deleted_at IS NULL AND archived_at IS NULL FOR UPDATE`, id).Scan(&exp, &mode, &t.UpdatedAt, &deadline, &t.Active)
 	if errors.Is(err, sql.ErrNoRows) || err == nil && mode != "external" {
 		return errForbidden
 	}
@@ -92,6 +92,9 @@ func (p postgres) update(ctx context.Context, id int64, fn func(task, *ledger) e
 	}
 	if err = tx.QueryRowContext(ctx, `SELECT clock_timestamp()`).Scan(&t.Now); err != nil {
 		return err
+	}
+	if deadline.Valid && !t.Now.Before(deadline.Time) {
+		t.Active = false
 	}
 	prev := len(l.Events)
 	if err = fn(t, &l); err != nil {
@@ -156,6 +159,15 @@ func (p postgres) update(ctx context.Context, id int64, fn func(task, *ledger) e
  ON CONFLICT(task_id) DO UPDATE SET ledger=EXCLUDED.ledger`, id, string(body))
 	if err != nil {
 		return err
+	}
+	if !l.startBy.IsZero() {
+		var now time.Time
+		if err = tx.QueryRowContext(ctx, `SELECT clock_timestamp()`).Scan(&now); err != nil {
+			return err
+		}
+		if !l.canCommitStart(now) || deadline.Valid && !now.Before(deadline.Time) {
+			return errConflict // roll back both running and its activity
+		}
 	}
 	return tx.Commit()
 }

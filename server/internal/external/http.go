@@ -207,62 +207,57 @@ func (b *Broker) serve(w http.ResponseWriter, r *http.Request, actor, op string)
 		}
 	}
 	var out any
-	var start *call
-	var rejected error
 	authorized := func(t task, l *ledger) bool {
 		return actor != "" || l.valid(t, token) && (op == "attach" || auth.ControllerID == l.ControllerID && auth.Epoch == l.Epoch && l.Identity.SessionID != "")
 	}
-	err := b.store.update(r.Context(), id, func(t task, l *ledger) error {
-		if !authorized(t, l) {
-			return errForbidden
+	// Both sides of catalog discovery must commit any expirations or
+	// unknown effects even if the requested operation is refused.
+	update := func(fn func(task, *ledger) error) error {
+		var rejected error
+		err := b.store.update(r.Context(), id, func(t task, l *ledger) error {
+			if !authorized(t, l) {
+				return errForbidden
+			}
+			before := len(l.Events)
+			l.sweep(t)
+			swept := len(l.Events) > before
+			if err := fn(t, l); err != nil {
+				if !swept {
+					return err
+				}
+				rejected = err
+			}
+			return nil
+		})
+		if err != nil {
+			return err
 		}
-		before := len(l.Events)
-		l.sweep(t)
-		swept := len(l.Events) > before
+		return rejected
+	}
+	err := update(func(t task, l *ledger) error {
 		var err error
 		out, err = l.handle(t, r, actor, op)
-		// Even a refused late approval must durably expire the proposal.
-		if err != nil && swept {
-			rejected = err
-			return nil
-		}
-		if err == nil && op == "decision" {
-			c := out.(*call)
-			if c.State == checking {
-				copy := *c
-				start = &copy
-			}
-		}
 		return err
 	})
 	if err != nil {
 		fail(w, err)
 		return
 	}
-	if rejected != nil {
-		fail(w, rejected)
-		return
-	}
 	if check, ok := out.(catalogCheck); ok {
 		// Resolve only after authenticating the session. A replay has
 		// already returned its durable receipt and skips live discovery.
 		tools := b.catalog(r.Context(), id, check.target)
-		err = b.store.update(r.Context(), id, func(t task, l *ledger) error {
-			if !authorized(t, l) {
-				return errForbidden
-			}
-			l.sweep(t)
-			if op == "submit" || op == "echo" {
-				// Another request may have persisted the same key while live
-				// discovery was in flight. Its durable receipt wins even if the
-				// catalog has since become unavailable.
-				if c, err := l.checkSubmission(t, check.proposal); c != nil || err != nil {
+		err = update(func(t task, l *ledger) error {
+			// An identical submission may have won while discovery was
+			// outside the transaction. Its receipt survives a catalog change.
+			if op != "tools" {
+				if c, err := l.replay(check.proposal); c != nil || err != nil {
 					out = c
 					return err
 				}
 			}
 			i := l.lookupIntent(check.IntentID)
-			if !l.eligible(t, i) || i.Target != check.target || i.WorkerID != check.WorkerID || i.WorkerID == 0 {
+			if !l.eligible(t, i) || !t.UpdatedAt.Equal(check.updatedAt) || i.Target != check.target || i.WorkerID != check.WorkerID || i.WorkerID == 0 {
 				return errForbidden
 			}
 			if op == "tools" {
@@ -281,13 +276,14 @@ func (b *Broker) serve(w http.ResponseWriter, r *http.Request, actor, op string)
 			return
 		}
 	}
-	if start != nil {
-		go b.execute(id, *start)
+	approved := op == "decision" && out.(*call).State == checking
+	if approved {
+		go b.execute(id, *out.(*call))
 	}
 	if op == "state" && actor == "" {
 		compactControllerState(out.(object))
 	}
-	if op == "submit" || op == "echo" || start != nil {
+	if op == "submit" || op == "echo" || approved {
 		w.WriteHeader(http.StatusAccepted)
 	}
 	_ = json.NewEncoder(w).Encode(out)
@@ -313,7 +309,8 @@ func compactControllerState(state object) {
 
 type catalogCheck struct {
 	proposal
-	target string
+	target    string
+	updatedAt time.Time
 }
 
 func (l *ledger) handle(t task, r *http.Request, actor, op string) (any, error) {
@@ -337,12 +334,8 @@ func (l *ledger) handle(t task, r *http.Request, actor, op string) (any, error) 
 		}
 		if l.TokenHash != "" {
 			l.LeaseEnd = t.Now
-			l.TokenHash = ""
-			l.sweep(t)
-			for _, i := range l.Intents {
-				i.Closed = true
-			}
-			l.record(t, "revoked", actor, nil, nil, 0)
+			l.sweepCalls(t)
+			l.closeLease(t, "revoked", actor)
 		}
 		if op != "issue" {
 			return object{"revoked": true}, nil
@@ -383,11 +376,19 @@ func (l *ledger) handle(t task, r *http.Request, actor, op string) (any, error) 
 		scope := maps.Clone(t.Scope)
 		maps.DeleteFunc(scope, func(v string, _ bool) bool { return !l.Grant[v] })
 		result["scope"] = slices.Sorted(maps.Keys(scope))
-		result["lease_valid"] = l.TokenHash != "" && t.Now.Before(l.LeaseEnd)
+		valid := l.TokenHash != "" && t.Now.Before(l.LeaseEnd)
+		result["lease_valid"] = valid
 		result["call_limit"] = maxCalls
 		result["calls_remaining"] = maxCalls - len(l.Calls)
 		result["intents"] = l.Intents
-		result["worker_limit"] = 1
+		blocked := l.hasUnknown()
+		remaining := 0
+		if valid && l.Identity.SessionID != "" && t.Active && len(scope) > 0 && !blocked {
+			remaining = max(0, maxWorkers-len(l.assignedWorkers()))
+		}
+		result["worker_limit"] = maxWorkers
+		result["workers_remaining"] = remaining
+		result["reconciliation_required"] = blocked
 		result["calls"] = l.Calls
 		if actor != "" {
 			result["instructions"] = l.Instructions
@@ -466,11 +467,18 @@ func (l *ledger) handle(t task, r *http.Request, actor, op string) (any, error) 
 		if !l.eligible(t, i) || i.SessionID != a.Session {
 			return nil, errForbidden
 		}
-		if i.WorkerID != 0 && i.Model == a.Model {
+		if i.WorkerID != 0 {
+			if i.Model != a.Model {
+				return nil, errConflict
+			}
 			return i, nil
 		}
-		for _, other := range l.Intents {
-			if !other.Closed && other.WorkerID != 0 {
+		workers := l.assignedWorkers()
+		if len(workers) >= maxWorkers || l.hasUnknown() {
+			return nil, errConflict
+		}
+		for _, other := range workers {
+			if other.SessionID == i.SessionID {
 				return nil, errConflict
 			}
 		}
@@ -483,7 +491,7 @@ func (l *ledger) handle(t task, r *http.Request, actor, op string) (any, error) 
 		if len(q["intent_id"]) != 1 || !l.eligible(t, i) || i.WorkerID == 0 || i.WorkerID != path("worker_id") {
 			return nil, errForbidden
 		}
-		return catalogCheck{proposal{IntentID: i.ID, WorkerID: i.WorkerID}, i.Target}, nil
+		return catalogCheck{proposal{IntentID: i.ID, WorkerID: i.WorkerID}, i.Target, t.UpdatedAt}, nil
 	case "submit", "echo":
 		var a struct {
 			lease
@@ -496,14 +504,14 @@ func (l *ledger) handle(t task, r *http.Request, actor, op string) (any, error) 
 		if c, err := l.checkSubmission(t, a.proposal); c != nil || err != nil {
 			return c, err
 		}
-		return catalogCheck{a.proposal, l.lookupIntent(a.IntentID).Target}, nil
+		return catalogCheck{a.proposal, l.lookupIntent(a.IntentID).Target, t.UpdatedAt}, nil
 	case "status":
 		id, key := numeric(q.Get("call_id")), q.Get("request_key")
-		if (id == 0) == (key == "") {
+		if len(q["intent_id"]) != 1 || len(q["call_id"])+len(q["request_key"]) != 1 || (id == 0) == (key == "") {
 			return nil, errInvalid
 		}
 		for _, c := range l.Calls {
-			if c.WorkerID == path("worker_id") && c.IntentID == numeric(q.Get("intent_id")) && (c.ID == id || c.RequestKey == key) {
+			if l.ownsReceipt(c) && c.WorkerID == path("worker_id") && c.IntentID == numeric(q.Get("intent_id")) && (c.ID == id || c.RequestKey == key) {
 				return c, nil
 			}
 		}
@@ -549,7 +557,7 @@ func (l *ledger) handle(t task, r *http.Request, actor, op string) (any, error) 
 		}
 		if op == "cancel" {
 			c := l.lookupCall(path("call_id"))
-			if c == nil || c.IntentID != i.ID || c.State != pending && c.State != checking {
+			if c == nil || c.IntentID != i.ID || c.WorkerID != i.WorkerID || !l.current(t, c) || c.State != pending && c.State != checking {
 				return nil, errConflict
 			}
 			l.transition(t, c, "cancelled", 0)
@@ -568,7 +576,7 @@ func (l *ledger) handle(t task, r *http.Request, actor, op string) (any, error) 
 			}
 			return i, nil
 		}
-		if l.busy() && i.WorkerID != 0 {
+		if i.WorkerID != 0 && (l.busy(i.WorkerID) || l.hasUnknown()) {
 			return nil, errConflict
 		}
 		i.Closed = true
