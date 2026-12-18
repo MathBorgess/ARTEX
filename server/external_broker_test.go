@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/intercept"
@@ -34,9 +35,11 @@ func TestBrokerCredentialSeparation(t *testing.T) {
 		{"POST", "/api/tasks/7/external/calls/1/decision", controller, 401},
 		{"POST", "/api/tasks/7/external/instructions", controller, 401},
 		{"POST", "/api/external/tasks/7/controllers", operator, 401},
+		{"POST", "/api/external/tasks/7/workers/8/calls", operator, 401},
 		// Only the intended credential family reaches a store, which is
 		// deliberately absent. A token prefix alone must never suffice.
 		{"POST", "/api/external/tasks/7/controllers", controller, 503},
+		{"POST", "/api/external/tasks/7/workers/8/calls", controller, 503},
 		{"POST", "/api/tasks/7/external/credentials", operator, 503},
 	} {
 		r := httptest.NewRequest(tc.method, tc.path, strings.NewReader("{}"))
@@ -87,11 +90,14 @@ func TestBrokerPostgresReplay(t *testing.T) {
 	s.ctx = t.Context()
 	id := strconv.FormatInt(row.ID, 10)
 	ic := intercept.New(pg)
-	runtime := &Task{ID: id, Guard: guard.NewWithInterceptor(ic), interceptor: ic}
+	runtime := &Task{ID: id, ControlMode: db.ControlModeExternal, Guard: guard.NewWithInterceptor(ic), interceptor: ic}
 	runtime.targetGate.Store(true)
 	s.m = &Manager{pg: pg, tasks: map[string]*Task{id: runtime}, dir: t.TempDir()}
 	s.sandboxMode = sandbox.ModeRequired
 	s.sandboxClient = &stubSandboxClient{health: sandbox.HealthResponse{OK: true, Docker: true}}
+	prev := agent.CurrentSandboxExecutor()
+	t.Cleanup(func() { agent.SetSandboxExecutor(prev) })
+	agent.SetSandboxExecutor(&agent.SandboxExecutor{Mode: sandbox.ModeRequired, Runner: s.sandboxClient})
 	operator, err := s.issueSession(httptest.NewRequest("POST", "/api/auth/login", nil), f.artex, 3)
 	if err != nil {
 		t.Fatal(err)
@@ -128,30 +134,94 @@ func TestBrokerPostgresReplay(t *testing.T) {
 	i := request(200, token, "POST", api+"/intents", `{`+lease+`,"session_id":"child","target":"lab.invalid","purpose":"offline"}`)
 	lease += fmt.Sprintf(`,"intent_id":%v`, i["intent_id"])
 	worker := request(200, token, "POST", api+"/workers", `{`+lease+`,"session_id":"child"}`)
-	path := fmt.Sprintf("%s/workers/%v/calls/echo", api, worker["worker_id"])
-	body := `{` + lease + `,"tool":"echo","request_key":"demo","arguments":{"message":"fixture"}}`
-	c := request(202, token, "POST", path, body)
-	request(202, operator, "POST", fmt.Sprintf("%s/calls/%v/decision", panel, c["call_id"]), `{"decision":"approve"}`)
-	deadline := time.Now().Add(4 * time.Second)
-	h = s.Handler()
-	for {
-		replay := request(202, token, "POST", path, body)
-		if replay["call_id"] != c["call_id"] {
-			t.Fatal("lost receipt")
+	// Exercise the built-in binding lock, JSONB argument round trip and
+	// the receipt after rebuilding the router. Seed only the local read.
+	for _, seed := range agent.BuiltinToolSeeds() {
+		if seed.Key == "knowledge_lookup" {
+			schema, _ := json.Marshal(seed.Schema)
+			agents, _ := json.Marshal(seed.Agents)
+			if err := pg.SeedTool(seed.Key, seed.Desc, schema, agents); err != nil {
+				t.Fatal(err)
+			}
 		}
-		if replay["status"] == "succeeded" {
-			break
+	}
+	calls := fmt.Sprintf("%s/workers/%v/calls", api, worker["worker_id"])
+	for _, tc := range []struct{ path, proposal, want string }{
+		{calls + "/echo", `"tool":"echo","request_key":"demo","arguments":{"message":"fixture"}`, "fixture"},
+		{calls, `"tool":"knowledge_lookup","request_key":"read","arguments":{"limit":1,"source":"cwe","query":"CWE-20"}`, "Improper Input Validation"},
+	} {
+		body := "{" + lease + "," + tc.proposal + "}"
+		c := request(202, token, "POST", tc.path, body)
+		request(202, operator, "POST", fmt.Sprintf("%s/calls/%v/decision", panel, c["call_id"]), `{"decision":"approve"}`)
+		h = s.Handler()
+		deadline := time.Now().Add(4 * time.Second)
+		for {
+			replay := request(202, token, "POST", tc.path, body)
+			if replay["call_id"] != c["call_id"] {
+				t.Fatal("changed call ID on replay")
+			}
+			if replay["status"] == "succeeded" {
+				message := replay["result"].(map[string]any)["message"].(string)
+				if !strings.Contains(message, tc.want) || replay["evidence_id"] == nil {
+					t.Fatal("missing result or evidence")
+				}
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("replay status %v", replay["status"])
+			}
+			time.Sleep(10 * time.Millisecond)
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("replay status %v", replay["status"])
-		}
-		time.Sleep(10 * time.Millisecond)
 	}
 	var count int
-	if err := pg.QueryRow(`SELECT count(*) FROM activity WHERE exploration_id=$1 AND kind='external' AND metadata->>'kind'='succeeded'`, row.ExplorationID).Scan(&count); err != nil || count != 1 {
+	if err := pg.QueryRow(`SELECT count(*) FROM activity WHERE exploration_id=$1 AND kind='external' AND metadata->>'kind'='succeeded'`, row.ExplorationID).Scan(&count); err != nil || count != 2 {
 		t.Fatalf("receipts %d: %v", count, err)
 	}
-	if len(runtime.Guard.Audit()) != 1 {
-		t.Fatal("expected one guarded execution")
+	if len(runtime.Guard.Audit()) != 2 {
+		t.Fatal("expected one guarded execution per call")
+	}
+}
+
+func TestBrokerRuntimePosture(t *testing.T) {
+	pg, scope := openFakeScopePG(t, []fakeScopeRow{{taskID: 7, kind: "root_domain", domain: "lab.invalid", approvedByOperator: true}})
+	ic := intercept.New(nil)
+	ic.SetRulesForTest(nil)
+	task := &Task{ID: "7", ControlMode: db.ControlModeExternal, Guard: guard.NewWithInterceptor(ic), interceptor: ic}
+	task.targetGate.Store(true)
+	original := agent.CurrentSandboxExecutor()
+	t.Cleanup(func() { agent.SetSandboxExecutor(original) })
+	stub := &stubSandboxClient{health: sandbox.HealthResponse{OK: true, Docker: true}}
+	s := &Server{m: &Manager{pg: pg, tasks: map[string]*Task{"7": task}, dir: t.TempDir()}, engine: &Engine{}, sandboxMode: sandbox.ModeRequired, sandboxClient: stub}
+	load := func() *external.Worker { return s.externalWorker(t.Context(), 7, "lab.invalid") }
+	if load() != nil {
+		t.Fatal("accepted unrelated sandbox")
+	}
+	agent.SetSandboxExecutor(&agent.SandboxExecutor{Mode: sandbox.ModeRequired, Runner: stub})
+	if w := load(); w == nil || w.Guard != task.Guard || w.Sandbox.TaskID != "7" || w.Scope.Interceptor != ic || w.Binding == nil {
+		t.Fatalf("missing live task runtime: %+v", w)
+	}
+	task.ControlMode = db.ControlModeInternal
+	if load() != nil {
+		t.Fatal("internal task accepted")
+	}
+	task.ControlMode = db.ControlModeExternal
+	task.turbo.Store(true)
+	if load() != nil {
+		t.Fatal("turbo accepted")
+	}
+	task.turbo.Store(false)
+	task.targetGate.Store(false)
+	if load() != nil {
+		t.Fatal("gate off accepted")
+	}
+	task.targetGate.Store(true)
+	stub.health.OK = false
+	if load() != nil {
+		t.Fatal("unavailable runner accepted")
+	}
+	stub.health.OK = true
+	scope.setApproved(7, "lab.invalid", false)
+	if load() != nil || len(stub.execs) != 0 {
+		t.Fatal("scope revocation ignored or runner invoked")
 	}
 }

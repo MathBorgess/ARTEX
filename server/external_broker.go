@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/intercept"
@@ -21,6 +22,7 @@ func (s *Server) registerExternalRoutes(mux *apiMux) {
 		pg = s.m.pg.DB
 	}
 	broker := external.New(s.ctx, pg, s.externalEchoGate)
+	broker.LoadWorker = s.externalWorker
 	broker.Register(func(pattern string, operator bool, h func(http.ResponseWriter, *http.Request, string)) {
 		p := perm.Controller
 		if operator {
@@ -41,47 +43,57 @@ func (s *Server) registerExternalRoutes(mux *apiMux) {
 	})
 }
 
-// The only available operation is synthetic. Still require a healthy runner,
-// checked egress configuration and the worker's hooks. Never resolve from
-// AugmentTools: that path can inject host tools and pass through on DB errors.
-func (s *Server) externalEchoGate(ctx context.Context, taskID int64, target, name string, input []byte) (func([]byte), bool) {
-	// Unknown tool names are scanned for declared targets by the guard.
-	// Reject target-bearing fixture text before the guard could initiate DNS.
-	if name != "echo" || len(intercept.ExtractTargets(name, input)) != 0 || s.m == nil || s.m.pg == nil || s.sandboxMode != sandbox.ModeRequired || s.checkSandboxReady(ctx) != nil {
-		return nil, false
+// Never use AugmentTools here. It can inject host tools and pass through
+// code defaults when the bindings database cannot be read.
+func (s *Server) externalWorker(ctx context.Context, taskID int64, target string) *external.Worker {
+	ex := agent.CurrentSandboxExecutor()
+	if ctx.Err() != nil || s.m == nil || s.m.pg == nil || s.sandboxMode != sandbox.ModeRequired ||
+		ex == nil || ex.Mode != sandbox.ModeRequired || ex.Runner != s.sandboxClient || s.checkSandboxReady(ctx) != nil {
+		return nil
 	}
 	id := strconv.FormatInt(taskID, 10)
 	t, ok := s.m.Task(id)
-	if !ok || t.Guard == nil || t.interceptor == nil || !t.targetGate.Load() || t.turbo.Load() {
-		return nil, false
+	if !ok || t.ID != id || t.ControlMode != db.ControlModeExternal || t.Guard == nil || t.interceptor == nil || !t.targetGate.Load() || t.turbo.Load() {
+		return nil
 	}
 	state := t.lifecycleSnapshot()
 	if state.Paused || state.Queued || db.IsTerminal(state.Status) {
-		return nil, false
+		return nil
 	}
 	info, err := taskSandboxRunInfoChecked(s.m.pg, s.m.dir, id)
 	if err != nil || !slices.Contains(info.ScopeDomains, target) && !slices.Contains(info.ScopeCIDRs, target) {
-		return nil, false
+		return nil
 	}
 	block, _, err := s.m.pg.Assets().TaskInterceptRulesSplit(taskID)
 	if err != nil {
-		return nil, false
+		return nil
 	}
 	global, err := s.m.pg.ListAssetInterceptRules()
 	if err != nil {
-		return nil, false
+		return nil
 	}
 	if _, _, hit := db.MatchAssetInterceptRules(append(global, block...), []string{target}, []string{target}, nil); hit {
+		return nil
+	}
+	return &external.Worker{
+		Sandbox: info, Scope: t.targetScope(0), Guard: t.Guard,
+		Stateful: s.engine.statefulGuardForTask(), Binding: s.m.pg.GetTool,
+	}
+}
+
+func (s *Server) externalEchoGate(ctx context.Context, taskID int64, target, name string, input []byte) (func([]byte), bool) {
+	// Unknown tool names are scanned for declared targets by the guard.
+	// Reject target-bearing fixture text before the guard could initiate DNS.
+	if name != "echo" || len(intercept.ExtractTargets(name, input)) != 0 {
 		return nil, false
 	}
-	// An intercept-enabled tool may enter the internal LLM judge. This
-	// synthetic operation has no such binding; refuse a conflicting setting.
-	if t.interceptor.IsToolEnabled(name) {
+	w := s.externalWorker(ctx, taskID, target)
+	if w == nil || w.Scope.Interceptor.IsToolEnabled(name) {
 		return nil, false
 	}
-	ctx = intercept.WithTaskContext(guard.WithoutModelJudge(ctx), id, "worker", nil)
-	ctx = intercept.WithTargetScope(ctx, t.targetScope(0))
-	hooks := t.Guard.Hooks()
+	ctx = intercept.WithTaskContext(guard.WithoutModelJudge(ctx), w.Scope.TaskID, "worker", nil)
+	ctx = intercept.WithTargetScope(ctx, w.Scope)
+	hooks := w.Guard.Hooks()
 	blocked, _, rewrite := hooks.PreToolUse(ctx, name, input)
 	if blocked || rewrite != nil || ctx.Err() != nil {
 		return nil, false

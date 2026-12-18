@@ -1,5 +1,5 @@
-// Package external implements a closed, offline worker protocol. It cannot
-// resolve agent, command, skill or MCP tools from a user-supplied name.
+// Package external implements a closed, offline worker protocol. It has no
+// dynamic command, skill, host or MCP tool resolver.
 package external
 
 import (
@@ -93,6 +93,14 @@ func (p postgres) update(ctx context.Context, id int64, fn func(task, *ledger) e
 		return tx.Commit()
 	} // reads and idempotent replays
 	for _, ev := range l.Events[prev:] {
+		// A proposal may have waited on the task lock since checking its
+		// binding. Pin the exact built-in through the admission/start commit.
+		// Only metadata is read here. The handler and hooks run outside tx.
+		if (ev.Kind == pending || ev.Kind == running) && ev.Tool != probe {
+			if err := lockBinding(ctx, tx, ev.Tool); err != nil {
+				return err
+			}
+		}
 		meta, err := json.Marshal(ev)
 		if err != nil {
 			return err
@@ -114,4 +122,25 @@ func (p postgres) update(ctx context.Context, id int64, fn func(task, *ledger) e
 		return err
 	}
 	return tx.Commit()
+}
+
+func lockBinding(ctx context.Context, tx *sql.Tx, name string) error {
+	tool := builtinRead(0, nil, name)
+	if tool == nil {
+		return errForbidden
+	}
+	schema, err := json.Marshal(tool.InputSchema())
+	if err != nil {
+		return err
+	}
+	var key string
+	err = tx.QueryRowContext(ctx, `SELECT key FROM tools
+ WHERE key=$1 AND system AND kind='builtin' AND enabled AND NOT deferred
+   AND jsonb_typeof(agents)='array' AND agents ? 'worker'
+   AND description=$2 AND schema=$3::jsonb FOR SHARE`,
+		name, tool.Description(), string(schema)).Scan(&key)
+	if errors.Is(err, sql.ErrNoRows) {
+		return errForbidden
+	}
+	return err
 }

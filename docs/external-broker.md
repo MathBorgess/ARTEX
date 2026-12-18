@@ -8,8 +8,8 @@ the task-mode change (migration 0042, external admission and engine suppression)
 before 0043. The latter deliberately fails without the control_mode column.
 Use a provisioned external task with a required, healthy sandbox, target gate
 on, Turbo off and explicit task allow rules. Company-only grants are unsupported.
-Use a simple exact_domain fixture such as lab.invalid. The only operation is
-an in-memory echo of non-sensitive fixture text. No command, network tool,
+Use a simple exact_domain fixture such as lab.invalid. The catalog includes
+two local worker reads and a synthetic echo. No command, target connection,
 skill, custom tool, inference provider or generic tool resolver is exposed.
 
 ## Operator
@@ -48,6 +48,7 @@ on every W operation. Do not send operator or provider secrets.
 | POST /intents | purpose, target, session_id, optional source_id | intent_id, controller_id and intent data |
 | POST /workers | intent_id, matching session_id, optional model | intent with worker_id |
 | GET W/tools | none | tools with name, description and inputSchema |
+| POST W/calls | request_key, tool, arguments matching the current worker schema | HTTP 202 receipt with call_id and status |
 | POST W/calls/echo | request_key, tool equal to echo, arguments containing message | HTTP 202 receipt with call_id and status |
 | GET W/calls/status | either call_id or request_key | same receipt with current status |
 | POST W/calls/{call_id}/cancel | reason | cancelled before running |
@@ -66,6 +67,32 @@ are self-reported. Errors expose a fixed error string, with 400 for invalid
 input, 401/403 for authorization, 409 for conflicts or limits, 503 for storage
 failures. On an uncertain response reconcile by request_key.
 
+## Worker calls
+
+The MCP facade should forward the exact worker tool name and arguments to
+`POST W/calls`. The legacy `/calls/echo` route accepts echo only. Each call
+requires a separate operator decision. An operator can approve or deny the
+proposal. Any edit requires a new proposal and request key.
+
+| Tool | Arguments | Effect |
+| --- | --- | --- |
+| `lease_status` | `{"host":"lab.invalid"}` | Reads the stateful guard's mutation lease for the intent's exact canonical host in this task. No wildcard, CIDR, omitted host or task-wide listing. |
+| `knowledge_lookup` | `{"source":"cwe","query":"CWE-20","limit":1}` | Searches the embedded reference pack. Source must be `cwe`, `wstg` or `attack`. Query must be nonblank with no surrounding whitespace. Optional integer limit is 1–5, default 5. |
+| `echo` | `{"message":"fixture"}` | Returns non-sensitive fixture text in memory. |
+
+Discovery and admission require a live task, lease, worker and sandbox.
+The two reads require unedited, enabled, non-deferred system built-ins bound
+to the worker role. The host excludes intercept bindings that could require a
+model judge. The server rechecks the binding at execution and locks the
+matching database row through the start commit. A required sandbox must be
+healthy and scoped even for these in-process reads.
+
+The broker gives Norma one approved tool-use block, one guarded tool and
+one turn. The synchronous callback returns the supplied block without a
+model provider. Worker hooks, schema validation, permissions and the live
+lease gate must all pass before the broker commits `running`. There is no
+background task manager, default tool set or internal inference.
+
 ## Durability and limits
 
 PostgreSQL serializes transitions on the task row. A bounded JSONB ledger and
@@ -79,9 +106,17 @@ A call starts pending_approval for five minutes. Approval moves it to checking
 for up to 15 seconds. Runner readiness, egress configuration and worker hooks
 must pass. Target-bearing messages are refused before DNS resolution. Changed
 hook input is refused. The broker rechecks the lease, task, scope, context and
-proposal before committing running. A successful receipt includes result
-(message, untrusted, sha256) and evidence_id, a content digest local to the
-ledger. Failure to establish permission denies or expires the call. A running
+proposal before committing running. The ledger pins the tool, argument values,
+target, lease epoch and operator. Older pending calls without a pinned grant
+expire. A successful receipt includes result (message, untrusted, sha256) and
+evidence_id, a content digest local to the ledger. Worker result messages
+preserve Norma's untrusted text frame. Errors, results over 16 KiB or
+credential-pattern matches return a fixed `failed` receipt. This conservative
+filter can withhold ordinary taxonomy prose. Large controller state responses
+set `results_omitted` and retain evidence IDs. Read individual results with
+`GET W/calls/status`.
+
+Failure to establish permission denies or expires the call. A running
 call missing its receipt after ten seconds or losing authorization becomes
 unknown on the next authorized access. No restart dispatch or automatic retry
 exists. Unknown blocks further submissions, including after rotation. There
@@ -89,6 +124,8 @@ is no reconciliation endpoint yet.
 
 The broker uses the task activity table for panel history. It does not publish
 SSE, create exploration nodes, export the ledger in archives, implement task
-creation or task lifecycle control, or run a sandbox command. The fake tool
-tests exercise HTTP and serialized state. TestBrokerPostgresReplay additionally
-requires a configured isolated test PostgreSQL database and migration 0042.
+creation or task lifecycle control, or run a sandbox command. Offline tests
+exercise both built-ins through HTTP and Norma using fake storage and a
+runner that rejects execution. TestBrokerPostgresReplay additionally
+requires a configured isolated test PostgreSQL database and migrations
+0042 and 0043.

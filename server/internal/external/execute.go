@@ -4,75 +4,93 @@ import (
 	"context"
 	"encoding/json"
 	"time"
+	"unicode/utf8"
 )
 
-// Gate checks live runtime posture and runs the host's worker hook. A missing
-// post hook, a block or modified input always denies this exact proposal.
+// Gate is retained for the original in-memory echo fixture only.
 type Gate func(ctx context.Context, taskID int64, target, name string, input []byte) (post func([]byte), allowed bool)
 
+const maxOutput = 16 << 10
+
 func (b *Broker) execute(id int64, accepted call) {
-	parent := b.ctx
-	if parent == nil {
+	if b.ctx == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
+	ctx, cancel := context.WithTimeout(b.ctx, 10*time.Second)
 	defer cancel()
 	// A panic, process exit or ambiguous commit leaves checking/running in
 	// storage. Recovery only expires or quarantines it. Never re-dispatch.
 	defer func() { _ = recover() }()
-	var target string
-	var armed bool
-	update := func(expected string, fn func(task, *ledger, *call)) error {
-		return b.store.update(ctx, id, func(t task, l *ledger) error {
+
+	// Each check reloads the exact operator-approved request. Return true
+	// only after a positive commit, never just because the callback ran.
+	update := func(ctx context.Context, expected string, fn func(task, *ledger, *call)) bool {
+		matched := false
+		err := b.store.update(ctx, id, func(t task, l *ledger) error {
 			l.sweep(t)
 			c := l.lookupCall(accepted.ID)
-			if c == nil || c.State != expected || c.proposal != accepted.proposal || c.Decision != "approve" || c.ControllerID != l.ControllerID || c.Tool != probe || !textOK(c.Arguments.Message) {
+			if c == nil || c.State != expected || c.proposal != accepted.proposal ||
+				c.Decision != "approve" || c.Operator == "" || c.Operator != accepted.Operator ||
+				c.ControllerID != accepted.ControllerID || c.Epoch != accepted.Epoch ||
+				c.Target != accepted.Target || !c.Arguments.valid(c.Tool) || !l.current(t, c) {
 				return nil
 			}
-			i := l.lookupIntent(c.IntentID)
-			if !l.eligible(t, i) || i.WorkerID != c.WorkerID || c.WorkerID == 0 {
-				return nil
+			matched = true
+			if fn != nil {
+				fn(t, l, c)
 			}
-			target = i.Target
-			fn(t, l, c)
 			return nil
 		})
+		return err == nil && matched && ctx.Err() == nil
 	}
-	if update(checking, func(task, *ledger, *call) {}) != nil || target == "" {
+	live := func(ctx context.Context) bool { return update(ctx, checking, nil) }
+	start := func(ctx context.Context) bool {
+		return update(ctx, checking, func(t task, l *ledger, c *call) {
+			l.transition(t, c, running, 10*time.Second)
+		})
+	}
+	if !live(ctx) {
 		return
 	}
 	input, _ := json.Marshal(accepted.Arguments)
-	var post func([]byte)
-	var allowed bool
-	if b.gate != nil {
-		post, allowed = b.gate(ctx, id, target, probe, input)
-	}
-	err := update(checking, func(t task, l *ledger, c *call) {
-		if !allowed || post == nil {
-			l.transition(t, c, denied, 0)
-			return
+	var message string
+	var state string
+	if accepted.Tool == probe {
+		var post func([]byte)
+		var allowed bool
+		if b.gate != nil {
+			post, allowed = b.gate(ctx, id, accepted.Target, probe, input)
 		}
-		l.transition(t, c, running, 10*time.Second)
-		armed = true
-	})
-	if err != nil || !armed || ctx.Err() != nil {
-		return
+		if !allowed || post == nil {
+			state = denied
+		} else if start(ctx) {
+			message = b.echo(accepted.Arguments.Message)
+			if ctx.Err() != nil || message != accepted.Arguments.Message {
+				return
+			}
+			output, _ := json.Marshal(receipt{Untrusted: true, Message: message, SHA256: digest(message)})
+			post(output)
+			state = succeeded
+		}
+	} else {
+		message, state = b.runWorker(ctx, id, accepted, input, live, start)
 	}
-	// Intentionally no generic tool dispatcher. The only production operation
-	// is an in-memory echo of a bounded string, with no I/O or model access.
-	message := b.echo(accepted.Arguments.Message)
-	if ctx.Err() != nil || message != accepted.Arguments.Message {
-		return
-	}
-	result := receipt{Untrusted: true, Message: message, SHA256: digest(message)}
-	output, _ := json.Marshal(result)
-	post(output)
 	if ctx.Err() != nil {
 		return
 	}
-	_ = update(running, func(t task, l *ledger, c *call) {
-		c.Result = &result
-		c.EvidenceID = "sha256:" + result.SHA256
-		l.transition(t, c, succeeded, 0)
-	})
+	switch state {
+	case denied:
+		update(ctx, checking, func(t task, l *ledger, c *call) { l.transition(t, c, denied, 0) })
+	case failed, succeeded:
+		// Retain the complete bounded Norma result or a fixed failure.
+		// Never persist private diagnostics, partial output or a raw error.
+		if state == failed || message == "" || len(message) > maxOutput || !utf8.ValidString(message) || secret.MatchString(message) {
+			state, message = failed, "worker result unavailable"
+		}
+		update(ctx, running, func(t task, l *ledger, c *call) {
+			c.Result = &receipt{Untrusted: true, Message: message, SHA256: digest(message)}
+			c.EvidenceID = "sha256:" + c.Result.SHA256
+			l.transition(t, c, state, 0)
+		})
+	}
 }
