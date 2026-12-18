@@ -872,10 +872,20 @@ func bhValidationHasProof(validation map[string]any) bool {
 	if reasons, ok := validation["rejection_reasons"].([]any); ok && len(reasons) > 0 {
 		return false
 	}
-	if verdict, ok := validation["gate_verdict"].(string); ok && verdict != "pass" {
+	if verdict, present := validation["gate_verdict"]; present && verdict != "pass" {
 		return false
 	}
-	if gates, ok := validation["gates"].(map[string]any); ok {
+	if verifier, present := validation["verifier"]; present {
+		result, ok := verifier.(map[string]any)
+		if !ok || result["confirmed"] != true {
+			return false
+		}
+	}
+	if rawGates, present := validation["gates"]; present {
+		gates, ok := rawGates.(map[string]any)
+		if !ok {
+			return false
+		}
 		for _, gate := range []string{"is_real", "in_scope", "exploitable", "not_duplicate"} {
 			result, ok := gates[gate].(map[string]any)
 			if !ok || result["passed"] != true {

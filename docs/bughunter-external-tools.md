@@ -83,7 +83,7 @@ completed validation or generated report. `bughunter_get_validation` reports
 the recorded `validation_status` separately from the read status.
 `bughunter_get_evidence` returns `STORED` only when local `validation.json`
 says `validated_finding` and includes a nonempty proof field or linked evidence
-ID, with no contradictory gate result or rejection reason. This is a local
+ID, with no contradictory gate or verifier result or rejection reason. This is a local
 claim, with `observed_by_artex=false`; it is not proof that ARTEX replayed or
 verified target traffic. A failed or empty validation remains `UNVERIFIED`.
 The broker's outer `succeeded` receipt means the tool call returned a payload;
