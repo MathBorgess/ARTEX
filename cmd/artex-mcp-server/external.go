@@ -29,8 +29,7 @@ func externalOperations() []operation {
 	const (
 		get    = http.MethodGet
 		post   = http.MethodPost
-		tasks  = "/api/external/tasks"
-		task   = tasks + "/{task_id}"
+		task   = "/api/external/tasks/{task_id}"
 		worker = task + "/workers/{worker_id}"
 	)
 	taskID := id("task_id")
@@ -41,19 +40,15 @@ func externalOperations() []operation {
 	withLease := func(extra ...field) []field { return slices.Concat(lease, extra) }
 	onWorker := func(extra ...field) []field { return slices.Concat(lease, []field{intentID, workerID}, extra) }
 	page := []field{optional(cursorField), optional(limitField)}
-	transition := enum("action", "pause", "resume", "cancel", "complete")
 	reason := textField("reason", 1024)
 	key := identifier("request_key")
 	return []operation{
 		{"preflight", "Read ARTEX health. This does not establish sandbox readiness, authorization or model access.", get, "/api/health", nil},
-		{"task_create", "Request an external task with explicit scope. Requires broker support for scoped creation.", post, tasks,
-			[]field{textField("target", 512), scopeField, textField("goal", 4096), optional(textField("name", 128))}},
 		{"controller_attach", "Attach a harness session to an external task. Returns controller_id and lease_epoch. Model metadata is self-reported.", post, task + "/controllers",
 			[]field{taskID, session, identifier("harness"), optional(identifier("version")), optional(identifier("model")), optional(identifier("model_source"))}},
 		{"controller_heartbeat", "Read the current controller lease and expiry.", post, task + "/controllers/{controller_id}/heartbeat", lease},
 		{"controller_detach", "Revoke this controller lease and close its intents without completing the task.", post, task + "/controllers/{controller_id}/detach", lease},
 		{"task_state", "Read scope, capacity, worker assignments, intents and calls for this task.", get, task + "/state", lease},
-		{"task_transition", "Request a task lifecycle change with a reason. Requires broker support for scoped transitions.", post, task + "/transition", withLease(transition, reason)},
 		{"intent_create", "Record an intent and its reasoning session in the declared scope.", post, task + "/intents",
 			withLease(session, textField("purpose", 1024), textField("target", 512), optional(id("source_id")))},
 		{"intent_transition", "Complete or cancel an intent with a reason.", post, task + "/intents/{intent_id}/transition", withLease(intentID, enum("action", "complete", "cancel"), reason)},
@@ -73,8 +68,20 @@ func externalOperations() []operation {
 }
 
 func newExternalServer(client *apiClient) *mcpServer {
-	s := &mcpServer{client: client, external: make(map[string]operation)}
-	for _, op := range externalOperations() {
+	return externalServer(client, nil)
+}
+
+func newBootstrapServer(operator *apiClient) *mcpServer {
+	return externalServer(operator, &taskPairings{byTask: make(map[string]credential)})
+}
+
+func externalServer(client *apiClient, pairings *taskPairings) *mcpServer {
+	s := &mcpServer{client: client, external: make(map[string]operation), pairings: pairings}
+	ops := externalOperations()
+	if pairings != nil {
+		ops = append(ops, createOperation())
+	}
+	for _, op := range ops {
 		s.external[externalPrefix+op.name] = op
 		props := map[string]any{}
 		var required []string
@@ -168,20 +175,6 @@ var limitField = field{name: "limit", schema: map[string]any{"type": "integer", 
 		return n, err == nil && n >= 1 && n <= 100
 	}}
 
-var scopeField = field{name: "scope", schema: map[string]any{"type": "array", "minItems": 1, "maxItems": 32, "items": textField("entry", 512).schema},
-	decode: func(raw json.RawMessage) (any, bool) {
-		var entries []string
-		if json.Unmarshal(raw, &entries) != nil || len(entries) < 1 || len(entries) > 32 {
-			return nil, false
-		}
-		for _, entry := range entries {
-			if strings.TrimSpace(entry) == "" || strings.ContainsRune(entry, 0) || len(entry) > 512 {
-				return nil, false
-			}
-		}
-		return entries, true
-	}}
-
 var echoArguments = field{name: "arguments", schema: map[string]any{
 	"type": "object", "properties": map[string]any{"message": textField("message", 1024).schema},
 	"required": []string{"message"}, "additionalProperties": false,
@@ -190,22 +183,35 @@ var echoArguments = field{name: "arguments", schema: map[string]any{
 	return args, err == nil
 }}
 
-func decodeFields(raw json.RawMessage, fields []field) (map[string]any, error) {
-	if len(raw) > 64<<10 || !utf8.Valid(raw) || !json.Valid(raw) || raw[0] != '{' {
-		return nil, errors.New("expected a JSON arguments object of at most 64 KiB")
+// Require unique, lowercase keys before selecting fields. In particular, a
+// duplicate ID in a creation receipt must never choose which lease to rotate.
+func objectFields(raw []byte) (map[string]json.RawMessage, error) {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || raw[0] != '{' || !utf8.Valid(raw) || !json.Valid(raw) {
+		return nil, errors.New("expected a JSON object")
 	}
-	// Refuse ambiguous IDs or arguments before remarshal can discard duplicates.
-	input := make(map[string]json.RawMessage, len(fields))
+	input := make(map[string]json.RawMessage)
 	d := json.NewDecoder(bytes.NewReader(raw))
 	d.Token()
 	for d.More() {
 		key, err := d.Token()
 		name, ok := key.(string)
 		var value json.RawMessage
-		if err != nil || !ok || input[name] != nil || d.Decode(&value) != nil {
-			return nil, errors.New("invalid or duplicate argument")
+		if err != nil || !ok || name != strings.ToLower(name) || input[name] != nil || d.Decode(&value) != nil {
+			return nil, errors.New("invalid or duplicate field")
 		}
 		input[name] = value
+	}
+	return input, nil
+}
+
+func decodeFields(raw json.RawMessage, fields []field) (map[string]any, error) {
+	if len(raw) > 64<<10 {
+		return nil, errors.New("expected a JSON arguments object of at most 64 KiB")
+	}
+	input, err := objectFields(raw)
+	if err != nil {
+		return nil, err
 	}
 	values := make(map[string]any, len(fields))
 	for _, f := range fields {
@@ -226,11 +232,7 @@ func decodeFields(raw json.RawMessage, fields []field) (map[string]any, error) {
 	return values, nil
 }
 
-func (op operation) request(raw json.RawMessage) (string, any, error) {
-	values, err := decodeFields(raw, op.fields)
-	if err != nil {
-		return "", nil, err
-	}
+func (op operation) request(values map[string]any) (string, any, error) {
 	if op.name == "call_status" && (values["call_id"] == nil) == (values["request_key"] == nil) {
 		return "", nil, errors.New("provide exactly one of call_id or request_key")
 	}
@@ -248,11 +250,6 @@ func (op operation) request(raw json.RawMessage) (string, any, error) {
 	}
 	if strings.Contains(path, "{") {
 		return "", nil, errors.New("missing ARTEX route parameter")
-	}
-	if op.name == "task_create" {
-		values["control_mode"] = "external"
-		values["target_gate"] = true
-		values["turbo"] = false
 	}
 	if op.method == http.MethodPost {
 		return path, values, nil
@@ -272,13 +269,35 @@ func (s *mcpServer) callExternal(ctx context.Context, name string, raw json.RawM
 	if !ok {
 		return "", errors.New("unknown external tool")
 	}
-	path, body, err := op.request(raw)
+	values, err := decodeFields(raw, op.fields)
 	if err != nil {
 		return "", err
 	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	data, err := s.client.do(ctx, op.method, path, body)
+	if op.name == "task_create" {
+		return s.createAndPair(ctx, op.path, values)
+	}
+
+	// Health is public. Every other operation needs a task bearer, never
+	// the operator session, even if pairing failed or is still in progress.
+	taskID, _ := values["task_id"].(json.Number)
+	bearer := ""
+	if op.name != "preflight" {
+		if s.pairings != nil {
+			bearer = s.pairings.token(taskID.String())
+		} else {
+			bearer = s.client.token
+		}
+		if bearer == "" {
+			return "", errors.New("no scoped credential for this task; check pairing or use a panel-issued credential")
+		}
+	}
+	path, body, err := op.request(values)
+	if err != nil {
+		return "", err
+	}
+	data, err := s.client.doWithBearer(ctx, op.method, path, body, bearer)
 	if err != nil {
 		if op.name == "call_submit" {
 			return "", fmt.Errorf("%w; reconcile by request_key before retrying", err)
@@ -296,14 +315,11 @@ func (s *mcpServer) callExternal(ctx context.Context, name string, raw json.RawM
 			return "", errors.New("missing call receipt; reconcile by request_key before retrying")
 		}
 	}
+	if op.name == "controller_detach" && s.pairings != nil {
+		s.pairings.forget(taskID.String())
+	}
 	if op.name == "visual_state" {
-		var args struct {
-			Task string `json:"task_id"`
-		}
-		if err := json.Unmarshal(raw, &args); err != nil {
-			return "", err
-		}
-		data, err = visualState(data, s.client.baseURL, args.Task)
+		data, err = visualState(data, s.client.baseURL, taskID.String())
 		if err != nil {
 			return "", err
 		}
