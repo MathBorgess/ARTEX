@@ -171,7 +171,7 @@ function PendingCall({
       <div className="flex gap-2">
         <Button
           size="sm"
-          disabled={busy || !target || call.tool !== "echo" || !call.arguments?.message}
+          disabled={busy || !target || !call.tool}
           onClick={() => void decide("approve")}
         >
           {t("Approve")}

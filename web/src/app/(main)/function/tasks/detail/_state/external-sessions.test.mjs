@@ -56,7 +56,11 @@ const state = {
 };
 
 test("live creation uses only explicit exact grants and leaves internal settings behind", async (context) => {
-  const fetch = context.mock.method(globalThis, "fetch", async () => Response.json(task, { status: 201 }));
+  const fetch = context.mock.method(globalThis, "fetch", async (url) =>
+    url === "/api/external/capabilities"
+      ? Response.json({ control_mode: "external", broker_protocol: 1 })
+      : Response.json(task, { status: 201 }),
+  );
   const draft = {
     target: " Lab.invalid ",
     scope: "lab.invalid\n192.0.2.1\nLAB.INVALID",
@@ -83,8 +87,9 @@ test("live creation uses only explicit exact grants and leaves internal settings
     await assert.rejects(api.createExternalTask({ ...draft, scope }));
   }
   assert.deepEqual(await api.createExternalTask(draft), task);
-  assert.equal(fetch.mock.callCount(), 1);
-  const [url, init] = fetch.mock.calls[0].arguments;
+  assert.equal(fetch.mock.callCount(), 2);
+  assert.equal(fetch.mock.calls[0].arguments[0], "/api/external/capabilities");
+  const [url, init] = fetch.mock.calls[1].arguments;
   assert.equal(url, "/api/tasks");
   assert.equal(init.method, "POST");
   assert.deepEqual(JSON.parse(init.body), {
@@ -103,6 +108,13 @@ test("live creation uses only explicit exact grants and leaves internal settings
       { enabled: true, action: "allow", kind: "exact_ip", pattern: "192.0.2.1" },
     ],
   });
+});
+
+test("an old server cannot receive external task creation", async (context) => {
+  const fetch = context.mock.method(globalThis, "fetch", async () => Response.json({ error: "not found" }, { status: 404 }));
+  await assert.rejects(api.createExternalTask({ target: "lab.invalid", scope: "lab.invalid", goal: "review", name: "Demo", taskMode: "pentest", coverageEnabled: false, coverageProfile: "web_api" }));
+  assert.equal(fetch.mock.callCount(), 1);
+  assert.equal(fetch.mock.calls[0].arguments[0], "/api/external/capabilities");
 });
 
 test("the live ledger feeds Sessions without inventing a connection or an active inference loop", async (context) => {

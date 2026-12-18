@@ -17,6 +17,11 @@ import (
 )
 
 func (s *Server) registerExternalRoutes(mux *apiMux) {
+	// A client must probe this before creating an external task. Older servers
+	// ignore control_mode on POST /api/tasks and may start the internal planner.
+	s.handle(mux, "GET /api/external/capabilities", perm.Authenticated, func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"control_mode": "external", "broker_protocol": 1})
+	})
 	var pg *sql.DB
 	if s.m != nil && s.m.pg != nil {
 		pg = s.m.pg.DB

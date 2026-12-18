@@ -83,6 +83,23 @@ func TestExternalInvalidRequestsNeverReachHTTP(t *testing.T) {
 	toolResult(t, s, "artex_external_task_transition", `{`+leaseFields+`,"action":"pause","reason":"review"}`, true)
 }
 
+func TestExternalRejectsAmbiguousRPCFields(t *testing.T) {
+	s := newExternalServer(fakeClient(t, testToken, func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("ambiguous envelope reached HTTP: %s", r.URL)
+	}))
+	for _, tc := range []struct{ input, want string }{
+		{`{"jsonrpc":"2.0","ID":1,"method":"tools/call","params":{"name":"artex_external_preflight","arguments":{}}}`, `-32600`},
+		{`{"jsonrpc":"2.0","id":1,"id":2,"method":"tools/call","params":{"name":"artex_external_preflight","arguments":{}}}`, `-32600`},
+		{`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"artex_external_preflight","arguments":{},"arguments":{"task_id":"7"}}}`, `-32602`},
+		{`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"Name":"artex_external_preflight","arguments":{}}}`, `-32602`},
+	} {
+		var out bytes.Buffer
+		if err := s.serve(t.Context(), strings.NewReader(tc.input+"\n"), &out); err != nil || !strings.Contains(out.String(), tc.want) {
+			t.Errorf("ambiguous RPC: %s (%v), want %s", out.String(), err, tc.want)
+		}
+	}
+}
+
 func TestExternalResponseBoundaries(t *testing.T) {
 	for _, tt := range []struct {
 		name       string

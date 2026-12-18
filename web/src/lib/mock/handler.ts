@@ -1207,6 +1207,9 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   }
 
   // ── tasks ──
+  if (path === "/external/capabilities" && m === "GET") {
+    return { control_mode: "external", broker_protocol: 1 };
+  }
   if (path === "/tasks" && m === "GET") {
     sortMockTasks();
     return { tasks: mockTasks.map(publicMockTask), active: mockActiveTask };

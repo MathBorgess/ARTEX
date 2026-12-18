@@ -99,6 +99,16 @@ func (s *mcpServer) createAndPair(ctx context.Context, path string, args map[str
 	}
 
 	operator := s.client
+	// Probe before the mutation: an older ARTEX ignores control_mode and starts
+	// its own model loop on task creation.
+	capability, err := operator.exchange(ctx, http.MethodGet, "/api/external/capabilities", nil, operator.token)
+	if err != nil {
+		return "", fmt.Errorf("external task creation requires a compatible ARTEX server: %w", err)
+	}
+	fields, err := objectFields(capability)
+	if err != nil || string(fields["control_mode"]) != `"external"` || string(fields["broker_protocol"]) != "1" {
+		return "", errors.New("external task creation requires a compatible ARTEX broker protocol")
+	}
 	raw, err := operator.exchange(ctx, http.MethodPost, path, body, operator.token)
 	if err != nil {
 		return "", fmt.Errorf("task creation failed: %w; check the panel before retrying", err)

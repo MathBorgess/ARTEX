@@ -50,6 +50,7 @@ func TestBootstrapStdio(t *testing.T) {
 		status                    int
 	}{
 		{"GET /api/health", "", "", `{"ok":true}`, 200},
+		{"GET /api/external/capabilities", operatorToken, "", `{"control_mode":"external","broker_protocol":1}`, 200},
 		{"POST /api/tasks", operatorToken, createBody, createdTask[:len(createdTask)-1] + `,"private":"` + operatorToken + `"}`, 201},
 		{"POST /api/tasks/12/external/credentials", operatorToken, "{}", issued, 200},
 		{"POST " + broker + "/controllers", issuedToken, `{"harness":"fixture","session_id":"main"}`, `{"controller_id":7,"lease_epoch":2,"nested":["artex_ext_One\u0054imeFixture","` + operatorToken + `"]}`, 200},
@@ -177,10 +178,12 @@ func TestBootstrapFailsClosed(t *testing.T) {
 			s := newBootstrapServer(fakeClient(t, operatorToken, func(w http.ResponseWriter, r *http.Request) {
 				calls++
 				switch {
-				case calls == 1 && r.URL.Path == "/api/tasks":
+				case calls == 1 && r.Method == http.MethodGet && r.URL.Path == "/api/external/capabilities":
+					io.WriteString(w, `{"control_mode":"external","broker_protocol":1}`)
+				case calls == 2 && r.URL.Path == "/api/tasks":
 					w.WriteHeader(201)
 					io.WriteString(w, tc.created)
-				case calls == 2 && tc.status != 0 && r.URL.Path == "/api/tasks/12/external/credentials":
+				case calls == 3 && tc.status != 0 && r.URL.Path == "/api/tasks/12/external/credentials":
 					w.WriteHeader(tc.status)
 					io.WriteString(w, tc.reply)
 				default:
@@ -191,7 +194,7 @@ func TestBootstrapFailsClosed(t *testing.T) {
 			if strings.Contains(got, issuedToken) || strings.Contains(got, operatorToken) {
 				t.Fatal("secret in failure response")
 			}
-			if tc.status != 0 && (calls != 2 || !strings.Contains(got, "task 12 created but not paired")) {
+			if tc.status != 0 && (calls != 3 || !strings.Contains(got, "task 12 created but not paired")) {
 				t.Fatal("missing partial failure notice")
 			}
 			toolResult(t, s, "artex_external_controller_attach", attachArgs, true)
@@ -214,6 +217,27 @@ func TestBootstrapRequiresExplicitScope(t *testing.T) {
 		createArgs[:len(createArgs)-1] + `,"intercept_rules":[]}`,
 	} {
 		toolResult(t, s, "artex_external_task_create", args, true)
+	}
+}
+
+func TestBootstrapRejectsOldServerBeforeCreatingTask(t *testing.T) {
+	for _, reply := range []string{"", `{"control_mode":"internal","broker_protocol":1}`, `{"control_mode":"external","broker_protocol":2}`} {
+		calls := 0
+		s := newBootstrapServer(fakeClient(t, operatorToken, func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			if r.Method != http.MethodGet || r.URL.Path != "/api/external/capabilities" {
+				t.Errorf("unexpected mutating request: %s %s", r.Method, r.URL.Path)
+			}
+			if reply == "" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			io.WriteString(w, reply)
+		}))
+		toolResult(t, s, "artex_external_task_create", createArgs, true)
+		if calls != 1 {
+			t.Errorf("preflight calls = %d, want 1", calls)
+		}
 	}
 }
 

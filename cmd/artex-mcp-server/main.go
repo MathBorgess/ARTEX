@@ -489,6 +489,11 @@ func (s *mcpServer) handleRequest(ctx context.Context, req rpcRequest) *rpcRespo
 	case "tools/list":
 		return reply(map[string]any{"tools": s.tools}, nil)
 	case "tools/call":
+		// Go's struct decoder accepts duplicate and case-folded keys. Reject
+		// ambiguous envelopes before selecting a tool or its arguments.
+		if _, err := objectFields(req.Params); err != nil {
+			return reply(nil, &rpcError{Code: -32602, Message: "invalid tools/call params"})
+		}
 		var p struct {
 			Name      string          `json:"name"`
 			Arguments json.RawMessage `json:"arguments"`
@@ -544,6 +549,10 @@ func (s *mcpServer) serve(ctx context.Context, in io.Reader, out io.Writer) erro
 		var req rpcRequest
 		if err := json.Unmarshal(line, &req); err != nil {
 			write(&rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{-32700, "parse error"}})
+			continue
+		}
+		if _, err := objectFields(line); err != nil {
+			write(&rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{-32600, "invalid request"}})
 			continue
 		}
 		if req.JSONRPC != "2.0" || req.Method == "" || !validRPCID(req.ID) {

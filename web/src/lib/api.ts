@@ -471,11 +471,18 @@ export const api = {
     if (!target || !input.scope.trim() || !input.goal.trim()) {
       throw new Error(t("Enter a target, authorized scope and goal."));
     }
+    const rules = externalAllowRules(target, input.scope);
+    // Older ARTEX servers ignore control_mode and would start an internal
+    // model loop. Confirm the broker protocol before any task mutation.
+    const capability = await get<{ control_mode?: string; broker_protocol?: number }>("/external/capabilities");
+    if (capability.control_mode !== "external" || capability.broker_protocol !== 1) {
+      throw new Error("External task creation requires a compatible ARTEX server.");
+    }
     return post<Task>("/tasks", {
       control_mode: "external",
       name: input.name.trim(),
       description: target,
-      intercept_rules: externalAllowRules(target, input.scope),
+      intercept_rules: rules,
       goal: input.goal.trim(),
       task_mode: input.taskMode,
       coverage_enabled: input.coverageEnabled,
