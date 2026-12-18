@@ -50,7 +50,7 @@ An operator can also set `ARTEX_EXTERNAL_MODE=1` and a live password-session
 has broader create authority and keeps the issued task tokens only in the
 adapter process. See [the MCP adapter contract](../cmd/artex-mcp-server/README.md).
 
-## Drive one worker
+## Drive the workers
 
 1. Call `artex_external_preflight`, then
    `artex_external_controller_attach` with the task ID, harness name and a
@@ -58,12 +58,16 @@ adapter process. See [the MCP adapter contract](../cmd/artex-mcp-server/README.m
    `lease_epoch`.
 2. Read `artex_external_task_state`, create an intent and open its worker with
    that same reasoning session ID. Read `artex_external_worker_tools` for the
-   worker's current names and input schemas.
+   worker's current names and input schemas. State returns at most eight
+   intents and calls per page; follow its two `next_*_cursor` fields.
 3. Choose one tool and its complete arguments in the harness. Submit it with
    a unique `request_key`. A submission receipt is an accepted proposal, not
    evidence of execution. An operator decides pending approvals in the panel.
    Read `artex_external_call_status` by call ID or request key until a terminal
    state. On a transport timeout, query the key before considering any retry.
+   A second reasoning session can open a second worker on another intent.
+   Each worker's calls are serial; the two workers can have separate calls in
+   flight. An `unknown` effect blocks new calls for the whole task.
 4. Read `artex_external_activity` or `artex_external_visual_state` for the
    event cursor, timeline and panel link. The panel's Sessions, Graph and
    Broadcast views use the task's recorded state. Poll and acknowledge panel
