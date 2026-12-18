@@ -99,6 +99,7 @@ func TestBugHunterScopeTaskFilesAndFindingTraversal(t *testing.T) {
 	bhWrite(t, first, "recon/lab.invalid/subdomains/all.txt", "a.lab.invalid\nb.lab.invalid\n")
 	bhWrite(t, second, "recon/lab.invalid/subdomains/all.txt", "other.lab.invalid\n")
 	bhWrite(t, first, "findings/lab.invalid/one.md", "Evidence for lab.invalid")
+	bhWrite(t, first, "findings/lab.invalid/sensitive.md", "Authorization: Basic Zm9vOmJhcg==")
 	bhWrite(t, first, "findings/other.invalid/secret.md", "another target")
 	a := bugHunterAdapter{workspace: first}
 	out := bhTestCall(t, a, "bughunter_subdomains", `{"target":"lab.invalid"}`, "lab.invalid")
@@ -119,6 +120,10 @@ func TestBugHunterScopeTaskFilesAndFindingTraversal(t *testing.T) {
 		if out["status"] != "denied" {
 			t.Fatalf("finding path %q escaped: %+v", bad, out)
 		}
+	}
+	out = bhTestCall(t, a, "bughunter_get_finding", `{"target":"lab.invalid","path":"sensitive.md"}`, "lab.invalid")
+	if strings.Contains(fmt.Sprint(out), "Zm9vOmJhcg") || out["content_preview"] != "[redacted]" {
+		t.Fatalf("finding preview leaked a credential: %+v", out)
 	}
 	outside := filepath.Join(first, "outside.md")
 	if err := os.WriteFile(outside, []byte("outside marker"), 0600); err != nil {

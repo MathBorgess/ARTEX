@@ -418,7 +418,14 @@ func bhLines(raw []byte, limit int) (int, []string) {
 
 var bhSecret = regexp.MustCompile("(?i)(artex_ext_[a-z0-9_-]+|bearer[[:space:]]+[^[:space:]]+|authorization|cookie[:=][^[:space:]]*|password|api[_-]?key|token[[:space:]]*[:=][^[:space:]]*|secret|sk-[a-z0-9_-]{12,}|eyj[a-z0-9_-]+\\.[^[:space:]]+|://[^/[:space:]]+@)")
 
-func bhRedact(s string) string { return bhSecret.ReplaceAllString(s, "[redacted]") }
+func bhRedact(s string) string {
+	// Replacing just a key such as "Authorization" could leave its value
+	// visible. Drop the whole value or line when a credential marker appears.
+	if bhSecret.MatchString(s) {
+		return "[redacted]"
+	}
+	return s
+}
 
 func bhJSON(raw []byte) (any, error) {
 	if len(raw) == 0 {
