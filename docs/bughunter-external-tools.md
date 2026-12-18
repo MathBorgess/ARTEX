@@ -1,0 +1,126 @@
+# BugHunter tools in an external ARTEX task
+
+ARTEX provides 25 task-scoped BugHunter-compatible MCP entry points under the
+reserved server name `artex-bughunter`. The suffixes match the 25 entry points
+in Agentic-Bug-Hunter's MCP server in `agentic-recon`. This adapter is ARTEX
+code; it does not run the third-party BugHunter server, recon scripts, hunt
+scanner or a model. All calls still enter through the external worker broker,
+which applies the task's scope, approval, sandbox and receipt ledger. A harness
+chooses the tool and arguments for every call.
+
+The four original pipeline entry points now return **plans only**:
+`bughunter_research`, `bughunter_recon`, `bughunter_hunt` and
+`bughunter_hunt_class`. Their results say `plan_only=true` and
+`network_effect=false`, then list individual MCP tool calls with arguments.
+They do not claim that recon, hunting or validation happened. Active probing
+still requires a separately enabled ARTEX single-request network tool. The
+current broker does not expose such a tool for these plans, so these four are
+useful for sequencing existing observations but cannot replace the original
+scanners yet. Never add the original BugHunter composite server to the external
+allowlist to fill that gap: it launches several hidden shell and network steps.
+
+## Capability map
+
+| Entry point suffix | Behavior in ARTEX | Data |
+| --- | --- | --- |
+| `bughunter_research` | plan only, mode-specific atomic reads | none |
+| `bughunter_scope_check` | exact intent-scope check | runner request |
+| `bughunter_get_scope` | authoritative scope snapshot | runner request |
+| `bughunter_recon` | plan only | none |
+| `bughunter_attack_surface` | count recon artifacts | task workspace |
+| `bughunter_subdomains` | read subdomain list | task workspace |
+| `bughunter_endpoints` | read URL list | task workspace |
+| `bughunter_parameters` | read parameter list | task workspace |
+| `bughunter_hunt` | plan only | none |
+| `bughunter_hunt_class` | plan only, carries class hint | none |
+| `bughunter_list_findings` | list finding files | task workspace |
+| `bughunter_get_finding` | read bounded finding preview and hash | task workspace |
+| `bughunter_validate` | read stored validation; no test performed | task workspace |
+| `bughunter_get_validation` | read stored validation | task workspace |
+| `bughunter_generate_report` | list draft files; no report generated | task workspace |
+| `bughunter_get_report` | list draft files | task workspace |
+| `bughunter_get_evidence` | read stored validation evidence | task workspace |
+| `bughunter_memory_search` | search target's journal entries | task workspace |
+| `bughunter_memory_get` | list target's journal entries | task workspace |
+| `bughunter_memory_patterns` | filter target's patterns | task workspace |
+| `bughunter_leads` | list target's leads | task workspace |
+| `bughunter_next_lead` | select untouched lead by priority | task workspace |
+| `bughunter_update_lead` | atomically update existing lead state | task workspace |
+| `bughunter_program` | read cached program stats; no live fetch | task workspace |
+| `bughunter_program_policy` | read cached program policy; no live fetch | task workspace |
+
+These tools read `/workspace/bughunter/` inside the task's MCP container. ARTEX
+mounts a different `/workspace` for each task. Recon files follow the
+BugHunter layout under `recon/<target>/`: `subdomains/all.txt`,
+`live/urls.txt` (falling back to `urls/all.txt`) and `params/all.txt`.
+Findings use `findings/<target>/` and `validation.json`; report drafts use
+`reports/<target>/`. The journal and patterns are
+`memory/journal.jsonl` and `memory/patterns.jsonl`, with a required
+`target` field per JSONL row. Leads use `memory/leads/<target>.jsonl`.
+Cached public program files use `programs/<handle>/stats.json` and
+`programs/<handle>/policy.md`. For IP/CIDR targets, the directory component
+is `scope-` followed by the first 24 hexadecimal characters of the SHA-256
+of the canonical target string; the tool still receives the original target.
+
+No file from the personal `agentic-recon` checkout or its live scope is read.
+The adapter bounds reads to 1 MiB, output to 14 KiB, and confines file access
+with Go's `os.Root`. The finding reader refuses paths outside the target's
+finding directory. Stored content is untrusted and common credential patterns
+are redacted; the external broker may reject a result when it still detects
+sensitive text. The adapter's local artifact store is separate from ARTEX's
+exploration database. To put a finding or fact in the ARTEX graph, use the
+broker's native graph tools when available.
+
+## Configure
+
+Build an administrator-owned MCP runtime image containing the current
+`artex-mcp-bridge` binary. The existing runtime target can be used:
+
+```sh
+docker build -f Dockerfile.mcp-rea --target runtime -t artex-mcp-runtime:local .
+```
+
+This build command is documentation; it was not run during the isolated host
+tests. Use an immutable image digest for a deployed runner. In the runner's
+`ARTEX_MCP_PROFILES_FILE`, add:
+
+```json
+{
+  "artex-bughunter": {
+    "image": "artex-mcp-runtime:local",
+    "command": "/usr/local/bin/artex-mcp-bridge",
+    "args": ["--builtin-bughunter"],
+    "memory_mib": 512
+  }
+}
+```
+
+In ARTEX MCP management, register a **stdio** server with the exact name
+`artex-bughunter`, enable it and make it visible to `worker`. Use the same
+command and argument there; with sandbox required, the runner profile is
+authoritative. A profile under this reserved name with a different command
+or argument fails closed.
+
+The external broker also requires an operator-owned exact-name allowlist.
+Set `ARTEX_EXTERNAL_MCP_TOOLS` on the ARTEX server to the comma-separated
+names below. This is a deliberate review step, not an automatic import:
+
+```text
+mcp__artex-bughunter__bughunter_research,mcp__artex-bughunter__bughunter_scope_check,mcp__artex-bughunter__bughunter_get_scope,mcp__artex-bughunter__bughunter_recon,mcp__artex-bughunter__bughunter_attack_surface,mcp__artex-bughunter__bughunter_subdomains,mcp__artex-bughunter__bughunter_endpoints,mcp__artex-bughunter__bughunter_parameters,mcp__artex-bughunter__bughunter_hunt,mcp__artex-bughunter__bughunter_hunt_class,mcp__artex-bughunter__bughunter_list_findings,mcp__artex-bughunter__bughunter_get_finding,mcp__artex-bughunter__bughunter_validate,mcp__artex-bughunter__bughunter_get_validation,mcp__artex-bughunter__bughunter_generate_report,mcp__artex-bughunter__bughunter_get_report,mcp__artex-bughunter__bughunter_get_evidence,mcp__artex-bughunter__bughunter_memory_search,mcp__artex-bughunter__bughunter_memory_get,mcp__artex-bughunter__bughunter_memory_patterns,mcp__artex-bughunter__bughunter_leads,mcp__artex-bughunter__bughunter_next_lead,mcp__artex-bughunter__bughunter_update_lead,mcp__artex-bughunter__bughunter_program,mcp__artex-bughunter__bughunter_program_policy
+```
+
+The broker currently restricts generic MCP tools to tasks with a single
+approved scope root equal to the intent target. This temporary restriction
+avoids changing a shared task proxy between different intent roots. It does
+not turn a cached program lookup into an active public API fetch.
+
+## Verification and remaining work
+
+Unit tests exercise all 25 descriptors, plan-only behavior, authoritative
+scope, task file isolation, finding path traversal, lead state update and
+cached program reads without target traffic. A live Docker profile test and
+a harness-model smoke test are still required after the image and server
+configuration exist. Next, expose a single-request, scoped HTTP/probe tool
+through the external broker, then let the harness compose active recon and
+hunt calls. Map task-local BugHunter artifacts into ARTEX graph records where
+the operator needs Graph and Broadcast views beyond the call ledger.
