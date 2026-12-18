@@ -334,6 +334,10 @@ func (b *Broker) catalog(ctx context.Context, id int64, intentID int64, target s
 			omit(s.Name)
 			return
 		}
+		if supportedToolSchema(s.Schema) != nil {
+			omit(s.Name)
+			return
+		}
 		encoded, err := json.Marshal(s)
 		if err != nil || len(encoded) > 8<<10 {
 			omit(s.Name)

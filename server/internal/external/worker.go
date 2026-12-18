@@ -83,7 +83,7 @@ func (b *Broker) runWorker(ctx context.Context, id int64, c call, input []byte, 
 			defer cleanup()
 		}
 	}
-	if tool == nil || !isMCP && !isNative && !isHTTP && !tool.IsReadOnly(input) || actool.ValidateInput(tool.InputSchema(), input) != nil {
+	if tool == nil || !isMCP && !isNative && !isHTTP && !tool.IsReadOnly(input) || validateToolInput(tool.InputSchema(), input) != nil {
 		return "", denied
 	}
 	if encoded, err := json.Marshal(tool.InputSchema()); err != nil || c.SchemaHash == "" || digest(string(encoded)) != c.SchemaHash {

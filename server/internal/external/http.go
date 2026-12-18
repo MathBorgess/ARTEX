@@ -318,6 +318,9 @@ func (b *Broker) serve(w http.ResponseWriter, r *http.Request, actor, op string)
 			if idx < 0 {
 				return errForbidden
 			}
+			if validateToolInput(tools[idx].Schema, []byte(check.Arguments.Raw)) != nil {
+				return errInvalid
+			}
 			var err error
 			out, err = l.submit(t, check.proposal, check.target)
 			if err == nil {

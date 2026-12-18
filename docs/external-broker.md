@@ -142,6 +142,11 @@ with an 8 KiB limit per entry. The response reports `truncated`,
 `omitted_count` and up to 16 `omitted_names` when eligible entries exceed
 those bounds. Omitted tools cannot be submitted; reduce the operator allowlist
 or use smaller schemas before relying on them.
+Tools whose JSON Schema uses constraints the broker cannot verify are also
+omitted. The broker checks required fields, unknown fields when
+`additionalProperties=false`, enums, supported bounds and nested shapes at
+submission and dispatch. It never treats Norma's permissive input validator
+as sufficient authorization for a third-party MCP call.
 The native tools require unedited, enabled, non-deferred system built-ins
 bound to the worker role. The host excludes intercept bindings that could
 require a model judge. The server rechecks the binding at execution and locks
