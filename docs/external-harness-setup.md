@@ -45,6 +45,30 @@ prove model access. For an ephemeral CLI session, use the client's supported
 environment injection; for a desktop client, verify how that client supplies
 secrets to local MCP subprocesses.
 
+For the synthetic smoke on `codex-cli 0.177.3`, the following flags connected
+the model to the stdio adapter without editing global Codex configuration.
+Supply `ARTEX_URL` and `ARTEX_EXTERNAL_TOKEN` to the parent process through a
+secret environment, never as `-c` values:
+
+```sh
+codex --no-daemon exec --ephemeral --ignore-user-config \
+  --sandbox read-only -m gpt-6-sol \
+  -c 'approval_policy="never"' \
+  -c 'mcp_servers.artex.command="/absolute/path/to/artex-mcp-server"' \
+  -c 'mcp_servers.artex.env_vars=["ARTEX_URL","ARTEX_EXTERNAL_TOKEN"]' \
+  -c 'mcp_servers.artex.tools.artex_external_call_submit.approval_mode="approve"' \
+  -c 'mcp_servers.artex.required=true' \
+  'Use the artex MCP tools to inspect the worker catalog and submit one approved call.'
+```
+
+Codex filters inherited variables for stdio MCP servers; `env_vars` forwards
+only the two named values. Its per-tool `approval_mode` lets this noninteractive
+run submit a proposal through MCP. ARTEX still requires a separate operator
+decision before executing that proposal. The [E2E smoke](../server/external_stdio_e2e_test.go)
+verified `worker_tools`, `call_submit`, `call_status` and an `echo` receipt on
+this CLI version; the model ID was requested by `-m`, not attested by the JSONL
+trace. Other versions and clients need their own check.
+
 An operator can also set `ARTEX_EXTERNAL_MODE=1` and a live password-session
 `ARTEX_TOKEN` for task creation directly from the harness. That bootstrap mode
 has broader create authority and keeps the issued task tokens only in the
