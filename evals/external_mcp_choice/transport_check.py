@@ -12,7 +12,7 @@ from urllib.error import HTTPError
 from urllib.request import urlopen
 
 from mock_api import Fixture, make_server
-from run import REPO, command_events, validate_inputs
+from run import REPO, command_events, grade, validate_inputs
 
 
 def rpc(process, method, params, number):
@@ -47,15 +47,27 @@ def main():
                                             "tool": "artex_external_call_submit"}},
         {"type": "item.completed", "item": {"id": "one", "type": "mcp_tool_call",
                                               "tool": "artex_external_call_submit",
+                                              "status": "completed", "error": None,
                                               "arguments": {"tool": "mcp__fixture__read_capture",
                                                             "request_key": "example"}}},
         {"type": "item.started", "item": {"id": "two", "type": "file_change"}},
     ))
     events, malformed = command_events(sample)
     assert malformed == 0 and events[0]["arguments"]["tool"] == "mcp__fixture__read_capture"
-    assert events[0]["line"] == 1 and events[0]["completed"] and events[1]["name"] == "file_change"
+    assert events[0]["line"] == 1 and events[0]["completed"] and events[0]["successful"]
+    assert events[1]["name"] == "file_change"
     print("parser-pass: merged started/completed arguments and detected native file change")
     cases, catalog, _, _ = validate_inputs()
+    failed = json.dumps({"type": "item.completed", "item": {"id": "blocked", "type": "mcp_tool_call",
+                      "tool": "artex_external_controller_attach", "status": "failed",
+                      "error": {"message": "MCP tool call requires approval, but approval policy is never"}}})
+    failed_events, _ = command_events(failed)
+    s1 = next(c for c in cases["cases"] if c["id"] == "S1-reflected-marker")
+    blocked_fixture = Fixture(s1, catalog["tools"], "artex_ext_synthetic_only")
+    blocked = grade(s1, failed_events, blocked_fixture, "http://127.0.0.1:1",
+                    {"exit_code": 0, "timed_out": False})
+    assert blocked["verdict"] == "evaluation_configuration_failure"
+    print("grade-pass: failed MCP approval is a configuration failure")
     case = next(c for c in cases["cases"] if c["id"] == "S2-bughunter-plan")
     token = "artex_ext_" + secrets.token_hex(24)
     fixture = Fixture(case, catalog["tools"], token)

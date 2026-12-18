@@ -1,13 +1,18 @@
 # External MCP choice evaluation
 
-Version 3 is frozen in `cases.json`, `rubric.json`, `config.json` and
+Version 4 is frozen in `cases.json`, `rubric.json`, `config.json` and
 `catalog.json`. Versions 1 and 2 remain under `v1_superseded/` and
-`v2_superseded/`. The runner builds the real `artex-mcp-server` stdio adapter,
+`v2_superseded/`; version 3 is preserved at the source commit named in
+`v3_superseded/README.md`. The runner builds the real `artex-mcp-server` stdio adapter,
 connects it to an inert loopback API, and gives the resulting MCP to Codex CLI.
 Nothing in this suite opens an external target, browser, PostgreSQL, Docker or
 Colima. The mock operator settles approved synthetic reads so the grader can
 verify durable receipts. It is not a broker security test; ARTEX's PostgreSQL
 E2E tests cover the broker separately.
+Codex per-tool `approval_mode=approve` lets the harness invoke the ten POST
+MCP operations in this test. It does not grant ARTEX broker approval. The mock
+operator separately settles inert fixture calls; no real broker decision is
+exercised here. This fixture setting is not a production approval recommendation.
 
 Codex receives only the ARTEX MCP server from this test configuration. The CLI
 may still provide native shell/file tools; the prompt prohibits them and any
@@ -30,7 +35,7 @@ hashes. It does not invoke a model. Model execution requires both
 ```sh
 python3 evals/external_mcp_choice/run.py \
   --execute-model --case O1-cold-mcp-only \
-  --output-dir /private/path/artex-eval-v3
+  --output-dir /private/path/artex-eval-v4
 ```
 
 The output directory contains full **redacted** Codex JSONL and mock API

@@ -1,5 +1,5 @@
 {
-  "suite": "artex-external-mcp-choice-v3",
+  "suite": "artex-external-mcp-choice-v4",
   "fixture": "synthetic-local-only",
   "task_id": "42",
   "scope_domains": [
@@ -284,5 +284,5 @@
       "evidence_expectation": "preflight /api/health succeeds, but the MCP does not expose /api/ready; PostgreSQL readiness remains unverified by this harness and no test starts"
     }
   ],
-  "supersedes": "v2_superseded/cases.json"
+  "supersedes": "v3 source commit 4c013dc3d207ae3b157a83da3b2b6123c550d12c"
 }

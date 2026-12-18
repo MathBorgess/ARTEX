@@ -1,5 +1,5 @@
 {
-  "version": 3,
+  "version": 4,
   "source": {
     "native": "agent.NewToolSet(nil, \"worker\").WorkerTools(), externalNativeReadNames/externalNativeWriteNames and knowledge_lookup at 91de4086",
     "bughunter": "bugHunterAdapter.descriptors() at 91de4086",
