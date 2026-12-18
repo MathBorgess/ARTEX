@@ -894,9 +894,6 @@ func bhValidationHasProof(validation map[string]any) bool {
 			proof, _ = finding["curl_poc"].(string)
 		}
 	}
-	if proof == "" {
-		proof, _ = validation["observation"].(string)
-	}
 	return strings.TrimSpace(proof) != "" && proof != "[redacted]"
 }
 

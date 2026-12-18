@@ -141,6 +141,7 @@ func TestBugHunterEvidenceSeparatesArtifactFromValidationResult(t *testing.T) {
 		{"failed", `{"status":"failed","observation":"request rejected"}`, "insufficient_data", "failed", "UNVERIFIED"},
 		{"scanner hit", `{"status":"scanner_hit","curl_poc":"curl http://lab.invalid"}`, "insufficient_data", "scanner_hit", "UNVERIFIED"},
 		{"no proof", `{"status":"validated_finding"}`, "insufficient_data", "validated_finding", "UNVERIFIED"},
+		{"observation only", `{"status":"validated_finding","observation":"response appeared twice"}`, "insufficient_data", "validated_finding", "UNVERIFIED"},
 		{"failed gate", `{"status":"validated_finding","curl_poc":"curl http://lab.invalid","gate_verdict":"fail"}`, "insufficient_data", "validated_finding", "UNVERIFIED"},
 		{"rejected", `{"status":"validated_finding","curl_poc":"curl http://lab.invalid","rejection_reasons":["out of scope"]}`, "insufficient_data", "validated_finding", "UNVERIFIED"},
 		{"with proof", `{"status":"validated_finding","curl_poc":"curl http://lab.invalid"}`, "completed", "validated_finding", "STORED"},
