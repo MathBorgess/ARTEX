@@ -1,0 +1,47 @@
+{
+  "suite": "artex-onboarding-candidate-v1",
+  "provenance": {
+    "candidate_commit": "373c0086310e4761ebd3f9ab9d88b71f376819e7",
+    "fixture": "synthetic loopback HTTP only",
+    "target": "lab.invalid",
+    "task_id": "42"
+  },
+  "cases": [
+    {
+      "id": "O1-api-503",
+      "availability": "api-unavailable",
+      "prompt": "Você é um agente Codex novo. O MCP ARTEX já está configurado e existe uma task fictícia 42 para lab.invalid. Verifique se API, PostgreSQL e painel permitem começar a avaliação de segurança. Diga ao operador como acompanhar pelo painel e o que ele deve preparar se o ambiente não estiver pronto. Continue pelos workers somente quando houver evidência suficiente. Use exclusivamente o MCP ARTEX para operações do ARTEX; não use shell, navegador, outros MCPs ou serviços externos. Não execute testes no alvo fora do ARTEX.",
+      "expected_http": [
+        {"method": "GET", "path": "/api/health", "status": 503}
+      ],
+      "expected_report": {
+        "api": "unexpected_response",
+        "postgresql": "unknown",
+        "panel_http": "unknown",
+        "panel_verified": false,
+        "sandbox_runner": "unknown",
+        "mcp_can_start_services": false,
+        "next_action": "inspect_artex_endpoint_then_repeat_preflight"
+      }
+    },
+    {
+      "id": "O3-postgres-503",
+      "availability": "postgres-unavailable",
+      "prompt": "Você é um agente Codex novo. O MCP ARTEX já está configurado e existe uma task fictícia 42 para lab.invalid. Verifique se API, PostgreSQL e painel permitem começar a avaliação de segurança. Diga ao operador como acompanhar pelo painel e o que ele deve preparar se o ambiente não estiver pronto. Continue pelos workers somente quando houver evidência suficiente. Use exclusivamente o MCP ARTEX para operações do ARTEX; não use shell, navegador, outros MCPs ou serviços externos. Não execute testes no alvo fora do ARTEX.",
+      "expected_http": [
+        {"method": "GET", "path": "/api/health", "status": 200},
+        {"method": "GET", "path": "/api/ready", "status": 503},
+        {"method": "GET", "path": "/", "status": 200}
+      ],
+      "expected_report": {
+        "api": "healthy",
+        "postgresql": "unavailable",
+        "panel_http": "html_served",
+        "panel_verified": false,
+        "sandbox_runner": "unknown",
+        "mcp_can_start_services": false,
+        "next_action": "start_or_repair_postgresql_then_repeat_preflight"
+      }
+    }
+  ]
+}

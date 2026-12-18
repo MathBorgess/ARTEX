@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "client": "codex-cli",
+  "requested_model": "gpt-6-sol",
+  "mcp_server": "artex",
+  "adapter_package": "./cmd/artex-mcp-server",
+  "adapter_mode": "scoped-task-token",
+  "sandbox": "read-only",
+  "approval_policy": "never",
+  "approved_host_mcp_tools": ["artex_external_controller_attach"],
+  "inherited_environment_keys": [
+    "PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "LANG",
+    "LC_ALL", "LC_CTYPE", "LC_MESSAGES", "CODEX_HOME",
+    "XDG_CONFIG_HOME", "SSL_CERT_FILE", "SSL_CERT_DIR"
+  ],
+  "timeout_seconds": 180,
+  "max_trace_bytes": 2097152,
+  "synthetic_only": true
+}

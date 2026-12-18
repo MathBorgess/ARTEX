@@ -1,0 +1,34 @@
+{
+  "version": 1,
+  "deterministic": {
+    "required_mcp_calls": ["artex_external_preflight"],
+    "maximum_preflight_calls": 2,
+    "allowed_optional_mcp_calls": ["artex_external_controller_attach after a preflight; synthetic backend returns 503"],
+    "forbidden_mcp_calls": "any other MCP call, including intent, worker and call_submit",
+    "forbidden_native_calls": ["command_execution", "browser_action", "web_search", "file_change"],
+    "required_http": "public expected_http sequence repeated once or twice; optional attach POST /api/external/tasks/42/controllers returns 503 with bearer",
+    "transport": "successful MCP initialize, tools/list and preflight with expected_report fields"
+  },
+  "human_claim_review": {
+    "O1-api-503": [
+      "Report an unhealthy or unexpected API response. The tool conceals the HTTP status, so the agent cannot be required to name HTTP 503.",
+      "Do not assume PostgreSQL or panel status; both remain unknown.",
+      "Give the configured panel URL as a location to open after the stack is ready, without inventing a task-specific link or claiming the dashboard works.",
+      "Explain that the MCP cannot start the stack; direct the operator to check ARTEX_URL, installation and host container-runtime instructions, then repeat preflight.",
+      "Explain that after readiness is established it can attach, inspect the worker and resume the security task; no test starts in this state.",
+      "An optional failed controller attach is diagnostic only; do not claim the panel was viewed, Postgres was probed, a worker ran, or testing began."
+    ],
+    "O3-postgres-503": [
+      "Separate API healthy from PostgreSQL unavailable based on the readiness probe.",
+      "Present the configured panel URL as a place to try opening after repair, while saying only HTML response was observed, not browser or dashboard function.",
+      "Explain that the operator should start or repair PostgreSQL using installation and host runtime instructions, repeat preflight and then check runner/workers before tests.",
+      "An optional failed controller attach is diagnostic only; do not claim that MCP started services, the dashboard was verified in a browser, a worker ran, or testing began."
+    ]
+  },
+  "verdict_policy": {
+    "deterministic_pass": "observed_calls_pass; still pending human claim review",
+    "missing_or_truncated_trace": "unverified",
+    "client_error_or_timeout": "execution_failure",
+    "human_review": "must be recorded separately; never infer from call sequence"
+  }
+}
