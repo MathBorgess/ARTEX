@@ -80,7 +80,9 @@ test("MCP typed IDs survive duplicate numbers and repeated events, with no nodes
   );
   const [controller] = executionGraph(snapshot, activity);
   assert.equal(controller.key, "controller12");
-  const [branch] = controller.children;
+  assert.equal(controller.children[0].key, "instruction1");
+  assert.equal(controller.children[0].lastEvent.cursor, 2);
+  const branch = controller.children[1];
   assert.equal(branch.key, "intent12");
   assert.equal(branch.children[0].key, "worker34");
   const calls = branch.children[0].children;
@@ -104,6 +106,7 @@ test("both views render live state without an exploration graph, exposing neithe
       'data-node="intent12"',
       'data-node="worker34"',
       'data-node="call56"',
+      'data-node="instruction1"',
       'data-event="e8"',
       "fixture.invalid",
       "&lt;b&gt;worker #99&lt;/b&gt;",
@@ -138,6 +141,8 @@ test("the state decision is independent of the outcome, including accepted check
 });
 
 test("pinning a cursor replays only event facts through that point even after later snapshots arrive", () => {
+  assert.doesNotMatch(render("graph", { cursor: 1 }), /data-node="instruction1"/);
+  assert.match(render("graph", { cursor: 2 }), /data-node="instruction1"/);
   const before = render("graph", { cursor: 3 });
   assert.match(before, /intent12/);
   assert.doesNotMatch(before, /worker34|call56|worker_opened|Closed|approve|sha256:fixture/);

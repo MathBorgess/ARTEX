@@ -53,12 +53,13 @@ export function executionGraph(snapshot: ExternalHarness | undefined, events: Ex
     const intent = record(reference("intent", event.intent_id), controller);
     const worker = record(reference("worker", event.worker_id), intent);
     const call = record(reference("call", event.call_id), worker);
+    const instruction = record(reference("instruction", event.instruction_id), controller);
     if (call) {
       call.tool = event.tool ?? call.tool;
       call.evidence = event.evidence_id ?? call.evidence;
       call.operator = event.operator ?? call.operator;
     }
-    for (const node of [controller, intent, worker, call]) {
+    for (const node of [controller, intent, worker, call, instruction]) {
       if (node) node.lastEvent = { cursor: event.cursor, kind: event.kind };
     }
   }
