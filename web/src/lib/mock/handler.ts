@@ -18,6 +18,7 @@ import type {
   CompanyScopeRule,
   Conversation,
   EvidenceBodyPreview,
+  ExternalHarness,
   FindingRetest,
   FindingTraffic,
   FindingTrafficBinding,
@@ -45,17 +46,7 @@ const mockInterceptPending = structuredClone(D.interceptPending);
 const mockInterceptDetails = structuredClone(D.interceptDetails);
 const mockTasks = structuredClone(D.tasks);
 
-export function queueMockInstruction(taskId: string, text: string) {
-  const task = mockTasks.find((item) => item.id === taskId);
-  const queue = task?.external?.instructions;
-  if (task?.control_mode !== "external" || !queue || ["done", "failed", "timeout"].includes(task.status)) {
-    throw new Error("No open external task");
-  }
-  if (!text.trim()) throw new Error("Empty instruction");
-  const instruction = { id: String(queue.length + 1), text: text.trim(), state: "queued" };
-  queue.push(instruction);
-  return { ...instruction };
-}
+const mockExternal = new Map<string, ExternalHarness>();
 
 export function getMockTargetGatePosture(
   tasks: readonly (Pick<Task, "status" | "target_gate" | "turbo"> & { target_gate_opt_out?: boolean })[],
@@ -1271,13 +1262,12 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       created.coverage_enabled = b.coverage_enabled !== false;
       created.task_mode = String(b.task_mode ?? "goal");
       created.coverage_profile = typeof b.coverage_profile === "string" ? b.coverage_profile : undefined;
-      created.external = {
-        target: String(b.target),
-        scope: String(b.scope),
-        workers: [],
+      mockExternal.set(id, {
+        scope: (b.intercept_rules as { pattern: string }[]).map((rule) => rule.pattern),
+        intents: [],
         calls: [],
         instructions: [],
-      };
+      });
     }
     const numericTaskID = nextMockTaskAssetID++;
     mockTaskAssetIDs.set(id, numericTaskID);
@@ -1422,6 +1412,20 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     if (index >= 0) mockTaskTemplates.splice(index, 1);
     return { deleted: id };
   }
+  if (seg[0] === "tasks" && seg[2] === "external") {
+    const selected = mockTasks.find((item) => item.id === seg[1]);
+    const state = mockExternal.get(seg[1]);
+    if (selected?.control_mode !== "external" || !state) throw new Error("No external task");
+    if (m === "GET" && seg[3] === "state") return structuredClone(state);
+    if (m === "GET" && seg[3] === "activity") return { events: [], next_cursor: 0 };
+    if (m === "POST" && seg[3] === "instructions" && !["done", "failed", "timeout"].includes(selected.status)) {
+      const cursor = (state.instructions?.length ?? 0) + 1;
+      const receipt = { instruction_id: cursor, cursor, text: String(b.text), acked: false };
+      state.instructions?.push(receipt);
+      return { ...receipt };
+    }
+    throw new Error("Unavailable in simulation");
+  }
   if (seg[0] === "tasks" && seg.length === 2 && m === "GET") {
     const task = mockTasks.find((item) => item.id === seg[1]);
     if (!task) throw new Error("task not found");
@@ -1451,6 +1455,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     const numericTaskID = mockTaskAssetID(id);
     const index = mockTasks.findIndex((item) => item.id === id);
     if (index >= 0) mockTasks.splice(index, 1);
+    mockExternal.delete(id);
     mockTaskAssetIDs.delete(id);
     deleteMockTaskAssetSources(id);
     if (numericTaskID !== undefined) {

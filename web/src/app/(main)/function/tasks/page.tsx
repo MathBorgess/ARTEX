@@ -3273,9 +3273,7 @@ function CreateTaskSheet({
       coverageProfile: taskMode === "coverage" ? coverageProfile : undefined,
       targetGate: targetGateMode === "auto" ? undefined : targetGateMode === "on",
       turbo, // always sent explicitly because the server defaults omitted turbo to true
-      interceptRules: interceptRules
-        .map((r) => ({ ...r, pattern: r.pattern.trim() }))
-        .filter((r) => r.pattern !== ""),
+      interceptRules: interceptRules.map((r) => ({ ...r, pattern: r.pattern.trim() })).filter((r) => r.pattern !== ""),
       credentials: credentials
         .map((c) => ({
           domain: c.domain.trim(),
@@ -3288,7 +3286,6 @@ function CreateTaskSheet({
   }
 
   async function createTask() {
-    if (external && !MOCK) return;
     if (!external && (!description.trim() || !goal.trim())) {
       toast.error(t("Please fill in the description and goal"));
       return;
@@ -3299,9 +3296,19 @@ function CreateTaskSheet({
     }
     dispatch({ type: "request/started", key: "create" });
     try {
-      if (external) await api.createExternalDemo(form);
-      else await createInternalTask();
-      toast.success(t("Task created"));
+      if (external) {
+        const created = await api.createExternalTask(form);
+        toast.success(t("Task created"), {
+          action: (
+            <Link className="ml-auto underline" href={`/function/tasks/detail?id=${encodeURIComponent(created.id)}`}>
+              {t("Sessions")} #{created.id}
+            </Link>
+          ),
+        });
+      } else {
+        await createInternalTask();
+        toast.success(t("Task created"));
+      }
       dispatch({ type: "taskCreated" });
       draftIdRef.current = "";
       onCreated();
@@ -3357,7 +3364,9 @@ function CreateTaskSheet({
                     {t("Target gate on. Turbo off. Sandbox and egress checks required. No internal planner or model.")}
                   </p>
                   <p className="mt-1 text-muted-foreground">
-                    {MOCK ? t("Simulation only. No execution.") : t("Available in mock mode only.")}
+                    {MOCK
+                      ? t("Simulation only. No execution.")
+                      : t("Open Sessions with a password login to issue a task token.")}
                   </p>
                 </div>
               )}
@@ -3416,6 +3425,7 @@ function CreateTaskSheet({
                 <Label htmlFor="external-target">{t("Target")}</Label>
                 <Input
                   id="external-target"
+                  placeholder="lab.invalid"
                   required
                   value={form.target}
                   onChange={(e) => dispatch({ type: "formFieldChanged", patch: { target: e.target.value } })}
@@ -3423,10 +3433,15 @@ function CreateTaskSheet({
                 <Label htmlFor="external-scope">{t("Authorized scope")}</Label>
                 <Textarea
                   id="external-scope"
+                  aria-describedby="external-scope-help"
+                  placeholder="lab.invalid"
                   required
                   value={form.scope}
                   onChange={(e) => dispatch({ type: "formFieldChanged", patch: { scope: e.target.value } })}
                 />
+                <p id="external-scope-help" className="text-xs text-muted-foreground">
+                  {t("Enter one exact domain or IP per line, including the target (up to 128).")}
+                </p>
               </div>
             )}
             <div className={external ? "hidden" : "grid gap-2"}>
@@ -3476,9 +3491,13 @@ function CreateTaskSheet({
               <Textarea
                 id="goal"
                 className="min-h-32"
-                placeholder={t(
-                  "Target and desired result, e.g. find and document unauthorized access to user records on app.example.com",
-                )}
+                placeholder={
+                  external
+                    ? t("Name the target and success criteria in at least 80 characters.")
+                    : t(
+                        "Target and desired result, e.g. find and document unauthorized access to user records on app.example.com",
+                      )
+                }
                 value={goal}
                 onChange={(e) => dispatch({ type: "formFieldChanged", patch: { goal: e.target.value } })}
               />
@@ -3786,9 +3805,9 @@ function CreateTaskSheet({
           <SheetClose asChild>
             <Button variant="outline">{t("Cancel")}</Button>
           </SheetClose>
-          <Button onClick={createTask} disabled={creating || uploading || (external && !MOCK)}>
+          <Button onClick={createTask} disabled={creating || uploading}>
             {creating && <Spinner data-icon="inline-start" />}
-            {creating ? t("Creating") : external ? t("Create simulation") : t("Create")}
+            {creating ? t("Creating") : external && MOCK ? t("Create simulation") : t("Create")}
           </Button>
         </SheetFooter>
       </SheetContent>
