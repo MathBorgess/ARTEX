@@ -60,15 +60,22 @@ codex --no-daemon exec --ephemeral --ignore-user-config \
   -c 'approval_policy="never"' \
   -c 'mcp_servers.artex.command="/absolute/path/to/artex-mcp-server"' \
   -c 'mcp_servers.artex.env_vars=["ARTEX_URL","ARTEX_EXTERNAL_TOKEN"]' \
+  -c 'mcp_servers.artex.tools.artex_external_controller_attach.approval_mode="approve"' \
+  -c 'mcp_servers.artex.tools.artex_external_intent_create.approval_mode="approve"' \
+  -c 'mcp_servers.artex.tools.artex_external_worker_open.approval_mode="approve"' \
   -c 'mcp_servers.artex.tools.artex_external_call_submit.approval_mode="approve"' \
   -c 'mcp_servers.artex.required=true' \
   'Use the artex MCP tools to inspect the worker catalog and submit one approved call.'
 ```
 
 Codex filters inherited variables for stdio MCP servers; `env_vars` forwards
-only the two named values. Its per-tool `approval_mode` lets this noninteractive
-run submit a proposal through MCP. ARTEX still requires a separate operator
-decision before executing that proposal. The [E2E smoke](../server/external_stdio_e2e_test.go)
+only the two named values. This noninteractive example explicitly allows the
+controller, intent and worker setup calls, then permits the harness to submit
+a proposal through MCP. ARTEX still requires a separate operator decision
+before executing that proposal. Without those setup approvals, Codex CLI
+0.177.3 refused `controller_attach` before it reached ARTEX in a first-run
+synthetic evaluation. Grant other lifecycle operations only when the session
+needs them. The [E2E smoke](../server/external_stdio_e2e_test.go)
 verified `worker_tools`, `call_submit`, `call_status` and an `echo` receipt on
 this CLI version; the model ID was requested by `-m`, not attested by the JSONL
 trace. Other versions and clients need their own check.
