@@ -1,5 +1,7 @@
 # External controller over stdio
 
+For an operator walkthrough, see [Connect an external MCP harness](../../docs/external-harness-setup.md).
+
 This command speaks MCP `2024-11-05` over newline-delimited JSON-RPC. Use
 `go build -o artex-mcp-server ./cmd/artex-mcp-server` from the repository root.
 Start the binary from any stdio MCP client. Set `ARTEX_URL` to a trusted

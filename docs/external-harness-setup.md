@@ -1,0 +1,76 @@
+# Connect an external MCP harness
+
+ARTEX can keep scope, execution state, approvals and evidence while an MCP
+client supplies the model and chooses every worker tool call. Codex and Claude
+Code use the same ARTEX MCP contract. The client must remain active to poll
+panel instructions; an idle client is never awakened by the server.
+
+## Prepare ARTEX
+
+1. Start ARTEX with a healthy **required** sandbox. Follow the normal ARTEX
+   startup instructions for your host. The MCP server connects to that
+   instance; it does not start another ARTEX process or a container VM.
+2. Build the MCP adapter from this checkout:
+
+   ```sh
+   go build -o ./bin/artex-mcp-server ./cmd/artex-mcp-server
+   ```
+
+3. In the ARTEX panel, create a task with **External harness** control, an
+   explicit exact domain or IP allow scope, target gate on and Turbo off.
+   On its Sessions tab, issue a task credential. Copy it once to the MCP
+   client's secret environment. ARTEX stores only its digest. Revoking or
+   rotating it closes the old controller context.
+
+The adapter reads `ARTEX_URL` and `ARTEX_EXTERNAL_TOKEN` from its process
+environment. Set `ARTEX_URL` to the already running ARTEX instance. Use HTTPS
+outside loopback. Inject the one-time token through the client's secret
+settings or a local secret manager. Keep it out of prompts, command arguments,
+shell history and repository files. The token is limited to its task and cannot
+approve its own tool calls.
+
+## Register the stdio adapter
+
+The installed CLI versions observed on 18 December 2026 accept these commands.
+Replace the path with the absolute path to the binary built above:
+
+```sh
+codex mcp add artex-external -- /absolute/path/to/artex-mcp-server
+claude mcp add --scope user artex-external -- /absolute/path/to/artex-mcp-server
+```
+
+Run the selected harness with `ARTEX_URL` and `ARTEX_EXTERNAL_TOKEN` available
+to its MCP subprocess. Registration alone does not establish a connection or
+prove model access. For an ephemeral CLI session, use the client's supported
+environment injection; for a desktop client, verify how that client supplies
+secrets to local MCP subprocesses.
+
+An operator can also set `ARTEX_EXTERNAL_MODE=1` and a live password-session
+`ARTEX_TOKEN` for task creation directly from the harness. That bootstrap mode
+has broader create authority and keeps the issued task tokens only in the
+adapter process. See [the MCP adapter contract](../cmd/artex-mcp-server/README.md).
+
+## Drive one worker
+
+1. Call `artex_external_preflight`, then
+   `artex_external_controller_attach` with the task ID, harness name and a
+   stable reasoning `session_id`. Record the returned `controller_id` and
+   `lease_epoch`.
+2. Read `artex_external_task_state`, create an intent and open its worker with
+   that same reasoning session ID. Read `artex_external_worker_tools` for the
+   worker's current names and input schemas.
+3. Choose one tool and its complete arguments in the harness. Submit it with
+   a unique `request_key`. A submission receipt is an accepted proposal, not
+   evidence of execution. An operator decides pending approvals in the panel.
+   Read `artex_external_call_status` by call ID or request key until a terminal
+   state. On a transport timeout, query the key before considering any retry.
+4. Read `artex_external_activity` or `artex_external_visual_state` for the
+   event cursor, timeline and panel link. The panel's Sessions, Graph and
+   Broadcast views use the task's recorded state. Poll and acknowledge panel
+   instructions from an **active** harness loop.
+
+The external task never starts ARTEX's internal planner or worker LLM loop.
+The harness's own native tools remain outside ARTEX's broker and audit trail;
+use the ARTEX MCP tools for target actions. Model names sent in controller
+metadata are self-reported. A successful model inference in the selected
+harness is needed to establish that model access actually works.

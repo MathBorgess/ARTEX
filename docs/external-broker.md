@@ -1,5 +1,8 @@
 # External broker slice
 
+For harness registration and an operator walkthrough, see
+[Connect an external MCP harness](external-harness-setup.md).
+
 This is the internal HTTP adapter for the MCP facade and operator panel. Apply
 the task-mode change (migration 0042, external admission and engine suppression)
 before 0043. The latter deliberately fails without the control_mode column.
