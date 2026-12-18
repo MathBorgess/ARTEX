@@ -143,6 +143,8 @@ func TestBugHunterEvidenceSeparatesArtifactFromValidationResult(t *testing.T) {
 		{"no proof", `{"status":"validated_finding"}`, "insufficient_data", "validated_finding", "UNVERIFIED"},
 		{"observation only", `{"status":"validated_finding","observation":"response appeared twice"}`, "insufficient_data", "validated_finding", "UNVERIFIED"},
 		{"failed gate", `{"status":"validated_finding","curl_poc":"curl http://lab.invalid","gate_verdict":"fail"}`, "insufficient_data", "validated_finding", "UNVERIFIED"},
+		{"unconfirmed verifier", `{"status":"validated_finding","curl_poc":"curl http://lab.invalid","verifier":{"confirmed":false}}`, "insufficient_data", "validated_finding", "UNVERIFIED"},
+		{"invalid gates", `{"status":"validated_finding","curl_poc":"curl http://lab.invalid","gates":[]}`, "insufficient_data", "validated_finding", "UNVERIFIED"},
 		{"rejected", `{"status":"validated_finding","curl_poc":"curl http://lab.invalid","rejection_reasons":["out of scope"]}`, "insufficient_data", "validated_finding", "UNVERIFIED"},
 		{"with proof", `{"status":"validated_finding","curl_poc":"curl http://lab.invalid"}`, "completed", "validated_finding", "STORED"},
 		{"linked evidence", `{"status":"validated_finding","gate_verdict":"pass","evidence_linked":true,"evidence_id":"ev-123"}`, "completed", "validated_finding", "STORED"},
