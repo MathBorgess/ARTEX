@@ -85,7 +85,7 @@ are in [external.go](external.go) and [bootstrap.go](bootstrap.go). Here `T` is
 | intent_create, intent_transition | POST T/intents or T/intents/{intent_id}/transition |
 | worker_open, worker_close | POST T/workers or W/close |
 | worker_tools | GET W/tools |
-| call_submit | POST W/calls/echo |
+| call_submit | POST W/calls |
 | call_status | GET W/calls/status |
 | call_cancel | POST W/calls/{call_id}/cancel |
 | instructions_poll, instruction_ack | GET T/instructions or POST T/instructions/{instruction_id}/ack |
@@ -103,7 +103,10 @@ are in [external.go](external.go) and [bootstrap.go](bootstrap.go). Here `T` is
 3. Check `task_state`, create an intent and open its worker using the same
    reasoning session ID. Pass `intent_id` and `worker_id` to worker operations.
    Discovery returns data and never adds new MCP tools.
-4. For a synthetic check, submit `"tool":"echo"`, a unique `request_key`
+4. Choose a name from `worker_tools`. The current fixed MCP schema accepts
+   `echo`, `knowledge_lookup` and `lease_status`; the broker may withhold a
+   tool for this worker's live binding and scope. For a synthetic check, submit
+   `"tool":"echo"`, a unique `request_key`
    and `"arguments":{"message":"fixture"}` along with the handles. Expect
    a JSON receipt with `call_id` and `status`, including on HTTP 202.
    Read status by **either** call ID **or** request key. Reconcile a timeout

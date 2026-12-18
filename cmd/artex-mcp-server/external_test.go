@@ -206,7 +206,7 @@ func TestExternalCatalogAndPanelFlow(t *testing.T) {
 		{"intent_create", `{` + leaseFields + `,"session_id":"child","purpose":"review","target":"fixture.invalid"}`, "POST", task + "/intents", `{"controller_id":7,"lease_epoch":2,"purpose":"review","session_id":"child","target":"fixture.invalid"}`, `{"intent_id":3}`},
 		{"worker_open", `{` + leaseFields + `,"intent_id":"3","session_id":"child"}`, "POST", task + "/workers", `{"controller_id":7,"intent_id":3,"lease_epoch":2,"session_id":"child"}`, `{"worker_id":4}`},
 		{"worker_tools", `{` + workerFields + `}`, "GET", worker + "/tools?" + workerQuery, "", `{"tools":[{"inputSchema":{"type":"object"},"name":"echo"}]}`},
-		{"call_submit", submission, "POST", worker + "/calls/echo", `{"arguments":{"message":"fixture"},"controller_id":7,"intent_id":3,"lease_epoch":2,"request_key":"demo/1+2","tool":"echo"}`, receipt},
+		{"call_submit", submission, "POST", worker + "/calls", `{"arguments":{"message":"fixture"},"controller_id":7,"intent_id":3,"lease_epoch":2,"request_key":"demo/1+2","tool":"echo"}`, receipt},
 		{"call_status", `{` + workerFields + `,"request_key":"demo/1+2"}`, "GET", worker + "/calls/status?" + workerQuery + "&request_key=demo%2F1%2B2", "", receipt},
 		{"call_status", `{` + workerFields + `,"call_id":"6"}`, "GET", worker + "/calls/status?call_id=6&" + workerQuery, "", done},
 		{"activity", `{` + leaseFields + `,"cursor":1}`, "GET", task + "/activity?controller_id=7&cursor=1&lease_epoch=2", "", `{"events":[{"call_id":6,"worker_id":4}],"next_cursor":2}`},
@@ -327,10 +327,46 @@ func TestExternalRejectInvalidFields(t *testing.T) {
 		{"call_submit", strings.Replace(submission, `"task_id":`, `"task_id":"1","task_id":`, 1)},
 		{"call_submit", strings.Replace(submission, `"message"`, `"other":true,"message"`, 1)},
 		{"call_submit", strings.Replace(submission, "fixture", strings.Repeat("x", 1025), 1)},
+		{"call_submit", strings.Replace(submission, `"tool":"echo"`, `"tool":"knowledge_lookup"`, 1)},
+		{"call_submit", strings.Replace(submission, `"arguments":{"message":"fixture"}`, `"arguments":{"host":"lab.invalid"}`, 1)},
 		{"call_submit", strings.Replace(submission, `"7"`, `"0"`, 1)},
 		{"call_submit", strings.Replace(submission, `"2"`, `null`, 1)},
 	} {
 		toolResult(t, s, "artex_external_"+tt.name, tt.args, true)
+	}
+}
+
+func TestExternalCuratedWorkerCalls(t *testing.T) {
+	for _, tc := range []struct {
+		name, arguments string
+	}{
+		{"knowledge_lookup", `{"source":"cwe","query":"CWE-79","limit":3}`},
+		{"lease_status", `{"host":"lab.invalid"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls int
+			s := newExternalServer(fakeClient(t, testToken, func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				if r.Method != http.MethodPost || r.URL.Path != "/api/external/tasks/12/workers/4/calls" || r.Header.Get("Authorization") != "Bearer "+testToken {
+					t.Fatalf("unexpected worker route or credential: %s %s", r.Method, r.URL.Path)
+				}
+				var body map[string]json.RawMessage
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil || string(body["tool"]) != `"`+tc.name+`"` {
+					t.Fatalf("unexpected tool body: %v %v", body, err)
+				}
+				var want, got any
+				if json.Unmarshal([]byte(tc.arguments), &want) != nil || json.Unmarshal(body["arguments"], &got) != nil || !reflect.DeepEqual(got, want) {
+					t.Fatalf("worker arguments changed: %v", got)
+				}
+				w.WriteHeader(http.StatusAccepted)
+				io.WriteString(w, `{"call_id":6,"status":"pending_approval"}`)
+			}))
+			args := `{` + workerFields + `,"request_key":"curated-1","tool":"` + tc.name + `","arguments":` + tc.arguments + `}`
+			toolResult(t, s, "artex_external_call_submit", args, false)
+			if calls != 1 {
+				t.Fatalf("calls = %d, want 1", calls)
+			}
+		})
 	}
 }
 
