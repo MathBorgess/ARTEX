@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -73,6 +74,27 @@ func (s *Server) externalWorker(ctx context.Context, taskID int64, target string
 	if err != nil || !slices.Contains(info.ScopeDomains, target) && !slices.Contains(info.ScopeCIDRs, target) {
 		return nil
 	}
+	// The task can contain several approved roots, but this worker's intent
+	// authorizes exactly one. Refresh the grant at every runner request so a
+	// revocation cannot fall back to the earlier snapshot.
+	info.RefreshScope = func(callCtx context.Context) ([]string, []string, error) {
+		if err := callCtx.Err(); err != nil {
+			return nil, nil, err
+		}
+		fresh, err := taskSandboxRunInfoChecked(s.m.pg, s.m.dir, id)
+		return fresh.ScopeDomains, fresh.ScopeCIDRs, err
+	}
+	info.ResolveDeny = func(callCtx context.Context) ([]sandbox.DenyRule, error) {
+		if err := callCtx.Err(); err != nil {
+			return nil, err
+		}
+		fresh, err := taskSandboxRunInfoChecked(s.m.pg, s.m.dir, id)
+		return fresh.DenyRules, err
+	}
+	info, ok = narrowExternalSandboxInfo(info, target)
+	if !ok {
+		return nil
+	}
 	block, _, err := s.m.pg.Assets().TaskInterceptRulesSplit(taskID)
 	if err != nil {
 		return nil
@@ -94,6 +116,46 @@ func (s *Server) externalWorker(ctx context.Context, taskID int64, target string
 			return s.externalNativeTools(callCtx, taskID, intentID, target)
 		},
 	}
+}
+
+func narrowExternalSandboxInfo(info agent.SandboxRunInfo, target string) (agent.SandboxRunInfo, bool) {
+	narrow := func(domains, cidrs []string) ([]string, []string, bool) {
+		if slices.Contains(domains, target) {
+			return []string{target}, nil, true
+		}
+		if slices.Contains(cidrs, target) {
+			return nil, []string{target}, true
+		}
+		return nil, nil, false
+	}
+	domains, cidrs, ok := narrow(info.ScopeDomains, info.ScopeCIDRs)
+	if !ok {
+		return agent.SandboxRunInfo{}, false
+	}
+	refresh, resolve := info.RefreshScope, info.ResolveScope
+	info.ScopeDomains, info.ScopeCIDRs = domains, cidrs
+	info.RefreshScope = func(ctx context.Context) ([]string, []string, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		currentDomains, currentCIDRs := domains, cidrs
+		if refresh != nil {
+			var err error
+			currentDomains, currentCIDRs, err = refresh(ctx)
+			if err != nil {
+				return nil, nil, err
+			}
+		} else if resolve != nil {
+			currentDomains, currentCIDRs = resolve()
+		}
+		narrowDomains, narrowCIDRs, stillAllowed := narrow(currentDomains, currentCIDRs)
+		if !stillAllowed {
+			return nil, nil, errors.New("external intent target is no longer in task scope")
+		}
+		return narrowDomains, narrowCIDRs, nil
+	}
+	info.ResolveScope = nil
+	return info, true
 }
 
 // Only explicitly worker-visible stdio servers run in the task sandbox.
