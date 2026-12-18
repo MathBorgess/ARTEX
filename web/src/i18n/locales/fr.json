@@ -3033,6 +3033,7 @@
   "Use 1–1024 bytes of synthetic text. Never include secrets.": "Utilisez 1 à 1 024 octets de texte synthétique. N’incluez aucun secret.",
   "Expires at": "Expire le",
   "Controller ID": "ID du contrôleur",
+  "Replay shows recorded events only. Select Live to see current approval decisions.": "La relecture affiche uniquement les événements enregistrés. Sélectionnez En direct pour voir les décisions d’approbation actuelles.",
   "Valid lease": "Bail valide",
   "Task active": "Tâche active",
   "Calls remaining": "Appels restants",

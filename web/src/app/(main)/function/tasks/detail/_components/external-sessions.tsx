@@ -6,9 +6,9 @@ import { Button } from "@/components/ui/button";
 import { t } from "@/i18n";
 import { api } from "@/lib/api";
 import { MOCK } from "@/lib/mock/enabled";
-import { setVisibleInterval } from "@/lib/polling";
 import type { ExternalCall, ExternalEvent, ExternalHarness, Task } from "@/lib/types";
 
+import type { ExternalLedger } from "../_state/use-external-ledger";
 import { ExternalCredential } from "./external-credential";
 
 function reported(value?: string | boolean | number | null) {
@@ -352,79 +352,21 @@ export function ExternalPanel({ task, snapshot, activity, refresh }: PanelProps)
   );
 }
 
-// TaskDetail is keyed by task ID. Restart reads after a write so a slower,
-// pre-decision poll cannot restore stale approval controls.
-export function ExternalSessions({ task, stale }: { task: Task; stale?: boolean }) {
-  const [snapshot, setSnapshot] = React.useState<ExternalHarness>();
-  const [activity, setActivity] = React.useState<ExternalEvent[]>();
-  const [loadError, setLoadError] = React.useState("");
+export function ExternalSessions({
+  task,
+  stale,
+  snapshot,
+  activity,
+  failed,
+  refresh,
+}: ExternalLedger & { task: Task; stale?: boolean; refresh: () => void }) {
   const [actionError, setActionError] = React.useState("");
-  const reload = React.useRef<() => void>(undefined);
-
-  function refresh(error = "") {
-    setSnapshot(undefined);
-    setActionError(error);
-    reload.current?.();
-  }
-
-  React.useEffect(() => {
-    let cursor = 0;
-    let events: ExternalEvent[] = [];
-    let pending: AbortController | undefined;
-    async function load() {
-      if (pending) return;
-      pending = new AbortController();
-      const { signal } = pending;
-      try {
-        const state = await api.externalState(task.id, signal);
-        if (signal.aborted) return;
-        setSnapshot(state);
-        setLoadError("");
-      } catch (error) {
-        if (signal.aborted) return;
-        setSnapshot(undefined);
-        setActivity(undefined);
-        setLoadError(t("Load failed: {error}", { error: (error as Error).message }));
-        pending = undefined;
-        return;
-      }
-      try {
-        // Catch up a bounded ledger one page at a time, then poll just the delta.
-        while (!signal.aborted) {
-          const page = await api.externalActivity(task.id, cursor, signal);
-          if (signal.aborted) return;
-          const batch = page.events ?? [];
-          if (page.next_cursor <= cursor) break;
-          cursor = page.next_cursor;
-          events = [...events, ...batch].slice(-100);
-          if (batch.length < 100) break;
-        }
-        setActivity(events);
-      } catch {
-        if (!signal.aborted) setActivity(undefined);
-      } finally {
-        if (!signal.aborted) pending = undefined;
-      }
-    }
-    reload.current = () => {
-      pending?.abort();
-      pending = undefined;
-      void load();
-    };
-    void load();
-    const stop = setVisibleInterval(load, 5000);
-    return () => {
-      reload.current = undefined;
-      pending?.abort();
-      stop();
-    };
-  }, [task.id]);
 
   return (
     <>
-      {loadError && (
+      {failed && (
         <p role="alert" className="mb-3 text-destructive">
-          {loadError}
+          {failed === "state" ? t("External harness") : t("Activity feed")} · {t("Failed to load")}
         </p>
       )}
       {actionError && (
@@ -435,8 +377,11 @@ export function ExternalSessions({ task, stale }: { task: Task; stale?: boolean 
       <ExternalPanel
         task={task}
         snapshot={stale ? undefined : snapshot}
-        activity={stale || !snapshot ? undefined : activity}
-        refresh={refresh}
+        activity={stale || !snapshot ? undefined : activity?.slice(-100)}
+        refresh={(error = "") => {
+          setActionError(error);
+          refresh();
+        }}
       />
     </>
   );

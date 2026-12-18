@@ -3033,6 +3033,7 @@
   "Use 1–1024 bytes of synthetic text. Never include secrets.": "请使用 1–1024 字节的模拟文本。切勿包含机密信息。",
   "Expires at": "到期时间",
   "Controller ID": "控制器 ID",
+  "Replay shows recorded events only. Select Live to see current approval decisions.": "回放仅显示已记录的事件。选择“实时”可查看当前的审批决定。",
   "Valid lease": "租约有效",
   "Task active": "任务处于活动状态",
   "Calls remaining": "剩余调用次数",

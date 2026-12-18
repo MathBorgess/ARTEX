@@ -3033,6 +3033,7 @@
   "Use 1–1024 bytes of synthetic text. Never include secrets.": "1–1024 bayt sentetik metin kullanın. Gizli bilgiler eklemeyin.",
   "Expires at": "Geçerlilik sonu",
   "Controller ID": "Denetleyici kimliği",
+  "Replay shows recorded events only. Select Live to see current approval decisions.": "Yeniden oynatma yalnızca kaydedilmiş olayları gösterir. Güncel onay kararlarını görmek için Canlı seçeneğini belirleyin.",
   "Valid lease": "Geçerli kiralama",
   "Task active": "Görev etkin",
   "Calls remaining": "Kalan çağrılar",
