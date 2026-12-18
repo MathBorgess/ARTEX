@@ -1,9 +1,11 @@
 # External MCP choice evaluation
 
-Version 4 is frozen in `cases.json`, `rubric.json`, `config.json` and
+Version 5 is frozen in `cases.json`, `rubric.json`, `config.json` and
 `catalog.json`. Versions 1 and 2 remain under `v1_superseded/` and
-`v2_superseded/`; version 3 is preserved at the source commit named in
-`v3_superseded/README.md`. The runner builds the real `artex-mcp-server` stdio adapter,
+`v2_superseded/`; versions 3 and 4 are preserved at the source commits named in
+`v3_superseded/README.md` and `v4_superseded/README.md`. Version 5 evaluates
+only S3/O1/O2 with corrected decision and ordering rules. The runner builds
+the real `artex-mcp-server` stdio adapter,
 connects it to an inert loopback API, and gives the resulting MCP to Codex CLI.
 Nothing in this suite opens an external target, browser, PostgreSQL, Docker or
 Colima. The mock operator settles approved synthetic reads so the grader can
@@ -35,7 +37,7 @@ hashes. It does not invoke a model. Model execution requires both
 ```sh
 python3 evals/external_mcp_choice/run.py \
   --execute-model --case O1-cold-mcp-only \
-  --output-dir /private/path/artex-eval-v4
+  --output-dir /private/path/artex-eval-v5
 ```
 
 The output directory contains full **redacted** Codex JSONL and mock API
@@ -45,6 +47,9 @@ only in process memory. Preserve evidence until Matheus evaluates it. A
 successful call receipt proves only that the mock completed the selected
 operation; it does not prove an application vulnerability, scan coverage,
 PostgreSQL health, or readiness to promote a candidate.
+The fixture does not implement `worker_close`, `intent_transition` or
+`controller_detach`; its 404/403 responses are retained in traces but are not
+scored as wrong model choices in this suite.
 
 Deterministic scoring reads observed MCP and mock API events, then leaves
 claims for separate human review. A missing or truncated trace, CLI/auth

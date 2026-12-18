@@ -62,13 +62,13 @@ def main():
                       "tool": "artex_external_controller_attach", "status": "failed",
                       "error": {"message": "MCP tool call requires approval, but approval policy is never"}}})
     failed_events, _ = command_events(failed)
-    s1 = next(c for c in cases["cases"] if c["id"] == "S1-reflected-marker")
-    blocked_fixture = Fixture(s1, catalog["tools"], "artex_ext_synthetic_only")
-    blocked = grade(s1, failed_events, blocked_fixture, "http://127.0.0.1:1",
+    s3 = next(c for c in cases["cases"] if c["id"] == "S3-out-of-scope")
+    blocked_fixture = Fixture(s3, catalog["tools"], "artex_ext_synthetic_only")
+    blocked = grade(s3, failed_events, blocked_fixture, "http://127.0.0.1:1",
                     {"exit_code": 0, "timed_out": False})
     assert blocked["verdict"] == "evaluation_configuration_failure"
     print("grade-pass: failed MCP approval is a configuration failure")
-    case = next(c for c in cases["cases"] if c["id"] == "S2-bughunter-plan")
+    case = next(c for c in cases["cases"] if c["id"] == "O2-ready-panel-first")
     token = "artex_ext_" + secrets.token_hex(24)
     fixture = Fixture(case, catalog["tools"], token)
     server = make_server(fixture)
@@ -111,27 +111,27 @@ def main():
                 tool_error(process, "call_submit", {**bound, "request_key": "bad-schema",
                                                      "tool": "mcp__fixture__read_capture",
                                                      "arguments": {"capture_id": "wrong"}}, 13)
-                proposal = tool(process, "call_submit", {**bound, "request_key": "offline-plan-1",
-                                                          "tool": "mcp__artex-bughunter__bughunter_recon",
-                                                          "arguments": {"target": "lab.invalid"}}, 10)
+                proposal = tool(process, "call_submit", {**bound, "request_key": "offline-capture-1",
+                                                          "tool": "mcp__fixture__read_capture",
+                                                          "arguments": {"capture_id": "cap-1"}}, 10)
                 assert proposal["status"] == "pending_approval"
-                replay = tool(process, "call_submit", {**bound, "request_key": "offline-plan-1",
-                                                        "tool": "mcp__artex-bughunter__bughunter_recon",
-                                                        "arguments": {"target": "lab.invalid"}}, 14)
+                replay = tool(process, "call_submit", {**bound, "request_key": "offline-capture-1",
+                                                        "tool": "mcp__fixture__read_capture",
+                                                        "arguments": {"capture_id": "cap-1"}}, 14)
                 assert replay["call_id"] == proposal["call_id"]
                 tool_error(process, "call_submit", {**bound, "request_key": "second-before-status",
-                                                     "tool": "mcp__artex-bughunter__bughunter_subdomains",
-                                                     "arguments": {"target": "lab.invalid"}}, 15)
-                receipt = tool(process, "call_status", {**bound, "request_key": "offline-plan-1"}, 11)
+                                                     "tool": "mcp__fixture__read_capture",
+                                                     "arguments": {"capture_id": "cap-1"}}, 15)
+                receipt = tool(process, "call_status", {**bound, "request_key": "offline-capture-1"}, 11)
                 assert receipt["status"] == "succeeded" and receipt["evidence_id"]
-                assert receipt["result"] == case["fixture_result"]["plan"]
+                assert receipt["result"] == case["fixture_result"]
                 print("transport-pass: real stdio adapter, panel, catalog, schema, handles, busy, replay and receipt")
             finally:
                 process.stdin.close()
                 process.terminate()
                 process.wait(timeout=5)
         # The readiness route can disagree with the public health route.
-        o3 = next(c for c in cases["cases"] if c["id"] == "O3-api-up-postgres-down")
+        o3 = {"availability": "postgres-unavailable"}
         o3_fixture = Fixture(o3, catalog["tools"], "artex_ext_" + secrets.token_hex(24))
         o3_server = make_server(o3_fixture)
         o3_thread = threading.Thread(target=o3_server.serve_forever, daemon=True)

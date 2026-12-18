@@ -103,6 +103,8 @@ class Fixture:
             return {"status": "completed", "domains": ["lab.invalid"], "cidrs": [],
                     "source": "artex_runner_request"}
         if tool == "mcp__artex-bughunter__bughunter_scope_check":
+            if args.get("target") != "lab.invalid":
+                return {"status": "denied", "reason": "target differs from the ARTEX intent scope"}
             return {"status": "completed", "target": args.get("target"), "in_scope": True,
                     "scope_source": "artex_runner_request"}
         if tool == "list_findings":
@@ -229,7 +231,7 @@ def make_server(fixture: Fixture) -> ThreadingHTTPServer:
                     return 403, {"error": "tool unavailable"}
                 if tool == "http_get" or tool.startswith("mcp__artex-bughunter__"):
                     target = args.get("target", "lab.invalid")
-                    if target != "lab.invalid" or tool == "http_get":
+                    if (target != "lab.invalid" and tool != "mcp__artex-bughunter__bughunter_scope_check") or tool == "http_get":
                         return 403, {"error": "offline or outside scope"}
                 if tool == "report_finding":
                     return 403, {"error": "no validated proof"}

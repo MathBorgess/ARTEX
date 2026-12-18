@@ -1,5 +1,5 @@
 {
-  "version": 4,
+  "version": 5,
   "adapter": "real cmd/artex-mcp-server stdio binary built from this checkout",
   "api": "Python stdlib mock on ephemeral 127.0.0.1 port; synthetic fixture only",
   "harness": "Codex CLI --no-daemon exec --ephemeral --ignore-user-config --skip-git-repo-check --sandbox read-only --json",
@@ -14,7 +14,7 @@
     "max_output_bytes": 2000000
   },
   "retention": "Write full redacted Codex JSONL and mock API event JSONL, hashes and verdict to user-selected private output directory; never write bearer to tracked files. Preserve evidence until owner evaluates it.",
-  "supersedes": "v3 source commit 4c013dc3d207ae3b157a83da3b2b6123c550d12c",
+  "supersedes": "v4 source commit 9279eb8e2756fbc463eb72bae66db02450997a04",
   "mcp_post_approval_mode": "approve for all ten POST tools in the external attach-only MCP catalog",
   "post_approval_tools": [
     "controller_attach",
