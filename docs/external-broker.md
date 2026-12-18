@@ -10,7 +10,7 @@ Use a provisioned external task with a required, healthy sandbox, target gate
 on, Turbo off and explicit task allow rules. Company-only grants are unsupported.
 Use a simple exact_domain fixture such as lab.invalid. The catalog includes
 the broker's local reads, selected task-bound ARTEX worker tools, a synthetic
-echo and eligible task-scoped stdio MCP tools. Tool calls use the external
+echo, a bounded HTTP GET and eligible task-scoped stdio MCP tools. Tool calls use the external
 harness's model; the broker does not invoke an internal inference provider.
 
 ## Operator
@@ -80,6 +80,7 @@ proposal. Any edit requires a new proposal and request key.
 | `lease_status` | `{"host":"lab.invalid"}` | Reads the stateful guard's mutation lease for the intent's exact canonical host in this task. No wildcard, CIDR, omitted host or task-wide listing. |
 | `knowledge_lookup` | `{"source":"cwe","query":"CWE-20","limit":1}` | Searches the embedded reference pack. Source must be `cwe`, `wstg` or `attack`. Query must be nonblank with no surrounding whitespace. Optional integer limit is 1–5, default 5. |
 | `echo` | `{"message":"fixture"}` | Returns non-sensitive fixture text in memory. |
+| `http_get` | `{"url":"http://lab.invalid/path"}` | Sends one GET for the current intent's exact host and returns a verified recorder receipt. Requires capture, a healthy required sandbox, a single approved egress root and operator approval. |
 
 Seven unedited ARTEX worker reads are eligible when their built-in rows are
 enabled and bound to `worker`: `list_findings`, `list_assets`,
@@ -108,6 +109,17 @@ coverage. A native write that reports an error after execution is marked
 and activity before considering a new call.
 
 Discovery and admission require a live task, lease, worker and sandbox.
+`http_get` is an atomic read primitive, not the platform's legacy `WebFetch`.
+It accepts only a canonical absolute HTTP(S) URL with the current intent's
+exact host. It refuses redirects, URL or method rewrites, proxy bypass,
+responses without a verifiable `Content-Length`, and responses over 4 KiB.
+The recording proxy must retain a complete request and
+response attributable to this task and call. The broker compares its body,
+status, method and URL with the client response before returning evidence.
+Transport loss, incomplete bodies and missing or mismatched recorder entries
+become durable `unknown` receipts without automatic retry. The primitive is
+available only with one approved task egress root equal to the intent target;
+multi-root tasks need isolated per-intent transport before it can be exposed.
 Task-scoped stdio MCP tools are eligible only when their server is enabled and
 explicitly visible to the worker, their exact `mcp__server__tool` name is in
 the comma-separated operator setting `ARTEX_EXTERNAL_MCP_TOOLS`, and no visible
@@ -170,8 +182,8 @@ proposal before committing running. The ledger pins the tool, argument values,
 target, lease epoch and operator. Older pending calls without a pinned grant
 expire. The running commit waits for in-flight block-rule edits and evaluates
 the current task and global rules under that lock. A block committed later
-applies to subsequent starts; a future network tool also needs a per-request
-sandbox check. A successful receipt includes result (message, untrusted, sha256) and
+applies to subsequent starts; `http_get` performs a per-request sandbox check
+and recorder verification. A successful receipt includes result (message, untrusted, sha256) and
 evidence_id, a content digest local to the ledger. Worker result messages
 preserve Norma's untrusted text frame. Errors, results over 16 KiB or
 credential-pattern matches return a fixed `failed` receipt. This conservative
@@ -198,7 +210,8 @@ graph. A child intent's `source_id` links from its prior mapped intent; a root
 intent links from the exploration origin. The worker open/close transitions
 update the graph node's state. The broker does not publish SSE, export its
 ledger in archives, implement task creation or task lifecycle control, or run
-a sandbox command. PostgreSQL tests for graph mapping and native writes use
+general sandbox commands. PostgreSQL tests for graph mapping, native writes
+and HTTP GET use
 an isolated synthetic database.
 
 Other native worker tools remain unavailable in external mode. The full
@@ -209,7 +222,11 @@ too. Scan and Android ingest
 tools accept filesystem paths and need a bounded artifact contract. Ghidra
 jobs and reads need task-bound sidecar and artifact isolation. `network_access`
 changes task-wide egress grants and `wait_for_lease` exceeds the broker's
-short synchronous call window. Platform Bash, file tools, WebFetch and custom
-HTTP/script tools need per-request sandbox gates and durable transport
-receipts. Agentic-recon composite tools can hide nested calls, so they must be
-split or instrumented before the harness can approve every tool invocation.
+short synchronous call window. Platform Bash, file tools, legacy WebFetch and
+custom HTTP/script tools remain blocked pending their own per-request sandbox
+gates and durable transport receipts. `http_get` supplies one GET only; it
+does not implement WebFetch's broader behavior or execute BugHunter scanners.
+The 25 BugHunter MCP entry points include plan-only recon and hunt tools;
+catalog presence does not mean functional scanner parity. Agentic-recon
+composite tools can hide nested calls, so they must be split or instrumented
+before the harness can approve every tool invocation.

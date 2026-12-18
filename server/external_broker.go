@@ -115,6 +115,19 @@ func (s *Server) externalWorker(ctx context.Context, taskID int64, target string
 		worker.MCPTools = func(callCtx context.Context) ([]actool.CoreTool, func(), error) {
 			return s.externalMCPTools(callCtx, mcpInfo, t.targetScope(0))
 		}
+		worker.HTTPTool = func(callCtx context.Context) (actool.CoreTool, error) {
+			if err := callCtx.Err(); err != nil {
+				return nil, err
+			}
+			if s.m.Traffic() == nil || !s.m.TrafficEnabled() {
+				return nil, errors.New("external HTTP recorder unavailable")
+			}
+			row, err := s.m.pg.GetTool(external.HTTPGet)
+			if err != nil || !external.HTTPGetBound(row) {
+				return nil, errors.New("external HTTP worker binding unavailable")
+			}
+			return s.externalHTTPGetTool(taskID, target), nil
+		}
 	}
 	return worker
 }

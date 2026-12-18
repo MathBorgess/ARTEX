@@ -343,6 +343,22 @@ SELECT kind, pattern FROM asset_intercept_rules WHERE enabled`, taskID)
 }
 
 func lockBinding(ctx context.Context, tx *sql.Tx, name string) error {
+	if name == HTTPGet {
+		schema, err := json.Marshal(HTTPGetSchema())
+		if err != nil {
+			return err
+		}
+		var key string
+		err = tx.QueryRowContext(ctx, `SELECT key FROM tools
+ WHERE key=$1 AND system AND kind='builtin' AND enabled AND NOT deferred
+   AND jsonb_typeof(agents)='array' AND agents ? 'worker'
+   AND description=$2 AND schema=$3::jsonb FOR SHARE`,
+			HTTPGet, HTTPGetDescription, string(schema)).Scan(&key)
+		if errors.Is(err, sql.ErrNoRows) {
+			return errForbidden
+		}
+		return err
+	}
 	if strings.HasPrefix(name, "mcp__") {
 		// MCP tools have no row in the built-in tools table. Keep the
 		// selected stdio server and its worker visibility stable through

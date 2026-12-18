@@ -13,6 +13,7 @@ import (
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/server/internal/external"
 	"github.com/Autumn-27/artex/traffic"
 	"github.com/Autumn-27/norma/skill"
 	actool "github.com/Autumn-27/norma/tool"
@@ -308,6 +309,12 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 		if err := pg.SeedTool(s.Key, s.Desc, schema, agents); err != nil {
 			log.Printf("[tools] seed %s failed: %v", s.Key, err)
 		}
+	}
+	// The external HTTP tool has no internal-agent handler. Its exact binding
+	// is checked again when a broker proposal starts.
+	httpSchema, _ := json.Marshal(external.HTTPGetSchema())
+	if err := pg.SeedTool(external.HTTPGet, external.HTTPGetDescription, httpSchema, json.RawMessage(`["worker"]`)); err != nil {
+		log.Printf("[tools] seed %s failed: %v", external.HTTPGet, err)
 	}
 	// Seed the traffic host tools so they're bindable per-agent like built-ins.
 	// Default binding = worker (preserves prior behavior). Their runtime availability

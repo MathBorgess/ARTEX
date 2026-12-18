@@ -83,7 +83,7 @@ func (a *arguments) UnmarshalJSON(raw []byte) error {
 }
 
 func (a arguments) valid(name string) bool {
-	if strings.HasPrefix(name, "mcp__") || externalNativeNames[name] {
+	if strings.HasPrefix(name, "mcp__") || externalNativeNames[name] || name == HTTPGet {
 		return len(name) <= 128 && a.Raw != "" && !secret.MatchString(a.Raw)
 	}
 	raw := a.Raw
@@ -154,6 +154,7 @@ type Worker struct {
 	// Its cleanup releases transient discovery resources.
 	MCPTools    func(context.Context) ([]actool.CoreTool, func(), error)
 	NativeTools func(context.Context, int64) ([]actool.CoreTool, func(), error)
+	HTTPTool    func(context.Context) (actool.CoreTool, error)
 }
 
 func (w *Worker) available(id int64, target string) bool {
@@ -305,6 +306,18 @@ func (w *Worker) nativeTool(ctx context.Context, intentID int64, name string) (a
 	return nil, nil
 }
 
+func (w *Worker) httpTool(ctx context.Context) actool.CoreTool {
+	if w == nil || w.HTTPTool == nil || w.Scope.Interceptor == nil ||
+		w.Scope.Interceptor.IsToolEnabled(HTTPGet) {
+		return nil
+	}
+	tool, err := w.HTTPTool(ctx)
+	if err != nil || tool == nil || tool.Name() != HTTPGet {
+		return nil
+	}
+	return tool
+}
+
 func (b *Broker) catalog(ctx context.Context, id int64, intentID int64, target string) ([]toolSpec, int, []string) {
 	out := []toolSpec{}
 	bytesUsed := 0
@@ -383,6 +396,11 @@ func (b *Broker) catalog(ctx context.Context, id int64, intentID int64, target s
 					add(toolSpec{Name: t.Name(), Description: t.Description(), Schema: t.InputSchema()})
 				}
 			}
+		}
+	}
+	if w != nil {
+		if tool := w.httpTool(ctx); tool != nil {
+			add(toolSpec{Name: tool.Name(), Description: tool.Description(), Schema: tool.InputSchema()})
 		}
 	}
 	return out, omitted, omittedNames
