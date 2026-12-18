@@ -23,6 +23,9 @@ type Broker struct {
 	store store
 	ctx   context.Context
 	gate  Gate
+	// LoadWorker is called outside the task-row transaction. Without a
+	// runtime loader only the legacy, synthetic operation is available.
+	LoadWorker func(context.Context, int64, string) *Worker
 	// Test seam for a crash between the durable start and receipt.
 	echo func(string) string
 }
@@ -54,7 +57,8 @@ func (b *Broker) Register(register func(pattern string, operator bool, h func(ht
 		"POST " + base + "/workers":                               "open",
 		"POST " + worker + "/close":                               "close",
 		"GET " + worker + "/tools":                                "tools",
-		"POST " + worker + "/calls/echo":                          "submit",
+		"POST " + worker + "/calls":                               "submit",
+		"POST " + worker + "/calls/echo":                          "echo",
 		"GET " + worker + "/calls/status":                         "status",
 		"POST " + worker + "/calls/{call_id}/cancel":              "cancel",
 		"GET " + base + "/instructions":                           "poll",
@@ -104,7 +108,7 @@ type lease struct {
 }
 
 // Decode one bounded object and refuse duplicate or case-aliased keys.
-// Only arguments is nested and it has exactly one string field.
+// Only arguments may be nested, and its fields must be scalars.
 func decode(r *http.Request, dst any) error {
 	if r.Method == http.MethodGet || r.Method == http.MethodHead {
 		q := r.URL.Query()
@@ -205,8 +209,11 @@ func (b *Broker) serve(w http.ResponseWriter, r *http.Request, actor, op string)
 	var out any
 	var start *call
 	var rejected error
+	authorized := func(t task, l *ledger) bool {
+		return actor != "" || l.valid(t, token) && (op == "attach" || auth.ControllerID == l.ControllerID && auth.Epoch == l.Epoch && l.Identity.SessionID != "")
+	}
 	err := b.store.update(r.Context(), id, func(t task, l *ledger) error {
-		if actor == "" && (!l.valid(t, token) || op != "attach" && (auth.ControllerID != l.ControllerID || auth.Epoch != l.Epoch || l.Identity.SessionID == "")) {
+		if !authorized(t, l) {
 			return errForbidden
 		}
 		before := len(l.Events)
@@ -236,13 +243,68 @@ func (b *Broker) serve(w http.ResponseWriter, r *http.Request, actor, op string)
 		fail(w, rejected)
 		return
 	}
+	if check, ok := out.(catalogCheck); ok {
+		// Resolve only after authenticating the session. A replay has
+		// already returned its durable receipt and skips live discovery.
+		tools := b.catalog(r.Context(), id, check.target)
+		err = b.store.update(r.Context(), id, func(t task, l *ledger) error {
+			if !authorized(t, l) {
+				return errForbidden
+			}
+			l.sweep(t)
+			i := l.lookupIntent(check.IntentID)
+			if !l.eligible(t, i) || i.Target != check.target || i.WorkerID != check.WorkerID || i.WorkerID == 0 {
+				return errForbidden
+			}
+			if op == "tools" {
+				out = object{"tools": tools}
+				return nil
+			}
+			if !slices.ContainsFunc(tools, func(s toolSpec) bool { return s.Name == check.Tool }) {
+				return errForbidden
+			}
+			var err error
+			out, err = l.submit(t, check.proposal, check.target)
+			return err
+		})
+		if err != nil {
+			fail(w, err)
+			return
+		}
+	}
 	if start != nil {
 		go b.execute(id, *start)
 	}
-	if op == "submit" || start != nil {
+	if op == "state" && actor == "" {
+		compactControllerState(out.(object))
+	}
+	if op == "submit" || op == "echo" || start != nil {
 		w.WriteHeader(http.StatusAccepted)
 	}
 	_ = json.NewEncoder(w).Encode(out)
+}
+
+// Keep the common state response compatible. Large reference results can
+// otherwise push it past the MCP facade's 512 KiB limit. Preserve IDs and
+// evidence for lookup by /calls/status. Only edit the response projection.
+func compactControllerState(state object) {
+	raw, err := json.Marshal(state)
+	if err != nil || len(raw) < 512<<10 {
+		return
+	}
+	calls := state["calls"].([]*call)
+	compact := make([]call, len(calls))
+	for i, c := range calls {
+		compact[i] = *c
+		compact[i].Result = nil
+	}
+	state["calls"] = compact
+	state["results_omitted"] = true
+}
+
+type catalogCheck struct {
+	proposal
+	target string
 }
 
 func (l *ledger) handle(t task, r *http.Request, actor, op string) (any, error) {
@@ -371,20 +433,23 @@ func (l *ledger) handle(t task, r *http.Request, actor, op string) (any, error) 
 		return i, nil
 	case "tools":
 		i := l.lookupIntent(numeric(q.Get("intent_id")))
-		if !l.eligible(t, i) || i.WorkerID == 0 || i.WorkerID != path("worker_id") {
+		if len(q["intent_id"]) != 1 || !l.eligible(t, i) || i.WorkerID == 0 || i.WorkerID != path("worker_id") {
 			return nil, errForbidden
 		}
-		return object{"tools": []object{{"name": probe, "description": "Echo non-sensitive fixture data after operator approval. No network or shell.", "inputSchema": object{"type": "object", "required": []string{"message"}, "additionalProperties": false, "properties": object{"message": object{"type": "string", "minLength": 1, "maxLength": 1024}}}}}}, nil
-	case "submit":
+		return catalogCheck{proposal{IntentID: i.ID, WorkerID: i.WorkerID}, i.Target}, nil
+	case "submit", "echo":
 		var a struct {
 			lease
 			proposal
 		}
-		if decode(r, &a) != nil || a.WorkerID != 0 {
+		if decode(r, &a) != nil || a.WorkerID != 0 || op == "echo" && a.Tool != probe {
 			return nil, errInvalid
 		}
 		a.WorkerID = path("worker_id")
-		return l.submit(t, a.proposal)
+		if c, err := l.checkSubmission(t, a.proposal); c != nil || err != nil {
+			return c, err
+		}
+		return catalogCheck{a.proposal, l.lookupIntent(a.IntentID).Target}, nil
 	case "status":
 		id, key := numeric(q.Get("call_id")), q.Get("request_key")
 		if (id == 0) == (key == "") {

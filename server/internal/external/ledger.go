@@ -19,6 +19,7 @@ const (
 	running   = "running"
 	unknown   = "unknown"
 	denied    = "denied"
+	failed    = "failed"
 	succeeded = "succeeded"
 	// The first iteration intentionally admits a single serial worker.
 	maxCalls = 128
@@ -67,10 +68,6 @@ type instruction struct {
 	Acked  bool   `json:"acked"`
 }
 
-type arguments struct {
-	Message string `json:"message"`
-}
-
 type proposal struct {
 	RequestKey string    `json:"request_key"`
 	IntentID   int64     `json:"intent_id"`
@@ -89,6 +86,8 @@ type call struct {
 	proposal
 	ID           int64     `json:"call_id"`
 	ControllerID int64     `json:"controller_id"`
+	Epoch        int64     `json:"lease_epoch,omitempty"`
+	Target       string    `json:"target,omitempty"`
 	State        string    `json:"status"`
 	Expires      time.Time `json:"expires_at"`
 	Decision     string    `json:"decision,omitempty"`
@@ -180,6 +179,15 @@ func (l *ledger) eligible(t task, i *intent) bool {
 	return i != nil && !i.Closed && i.ControllerID == l.ControllerID && t.Active && l.Grant[i.Target] && t.Scope[i.Target] && t.Now.Before(l.LeaseEnd) && l.Identity.SessionID != ""
 }
 
+// A legacy echo proposal without a pinned target and epoch is still readable,
+// but cannot be approved under a later or inferred grant.
+func (l *ledger) current(t task, c *call) bool {
+	i := l.lookupIntent(c.IntentID)
+	return l.eligible(t, i) && l.TokenHash != "" && c.ControllerID == l.ControllerID &&
+		c.Epoch == l.Epoch && c.WorkerID != 0 && c.WorkerID == i.WorkerID &&
+		c.Target == i.Target && c.Arguments.scoped(c.Target)
+}
+
 // Losing a lease or missing a receipt never makes a running call retryable.
 // Sweep lazily on every authorized read/write, including after restart.
 func (l *ledger) sweep(t task) {
@@ -187,7 +195,7 @@ func (l *ledger) sweep(t task) {
 		if c.State != pending && c.State != checking && c.State != running {
 			continue
 		}
-		if t.Now.Before(c.Expires) && l.eligible(t, l.lookupIntent(c.IntentID)) {
+		if t.Now.Before(c.Expires) && l.current(t, c) {
 			continue
 		}
 		state := "expired"
@@ -208,26 +216,36 @@ func (l *ledger) busy() bool {
 	return false
 }
 
-func (l *ledger) submit(t task, p proposal) (*call, error) {
-	if !identifier(p.RequestKey) || p.Tool != probe || !textOK(p.Arguments.Message) {
+func (l *ledger) checkSubmission(t task, p proposal) (*call, error) {
+	if !identifier(p.RequestKey) || !p.Arguments.valid(p.Tool) {
 		return nil, errInvalid
 	}
 	for _, c := range l.Calls {
 		if c.RequestKey == p.RequestKey {
-			if c.WorkerID != p.WorkerID || c.IntentID != p.IntentID || c.Tool != p.Tool || c.Arguments != p.Arguments {
+			if c.proposal != p || c.ControllerID != l.ControllerID {
 				return nil, errConflict
 			}
 			return c, nil
 		}
 	}
 	i := l.lookupIntent(p.IntentID)
-	if !l.eligible(t, i) || i.WorkerID == 0 || i.WorkerID != p.WorkerID {
+	if !l.eligible(t, i) || i.WorkerID == 0 || i.WorkerID != p.WorkerID || !p.Arguments.scoped(i.Target) {
 		return nil, errForbidden
 	}
 	if l.busy() || len(l.Calls) >= maxCalls {
 		return nil, errConflict
 	}
-	c := &call{proposal: p, ID: newID(), ControllerID: l.ControllerID}
+	return nil, nil
+}
+
+func (l *ledger) submit(t task, p proposal, target string) (*call, error) {
+	if c, err := l.checkSubmission(t, p); c != nil || err != nil {
+		return c, err
+	}
+	if target == "" || l.lookupIntent(p.IntentID).Target != target {
+		return nil, errForbidden
+	}
+	c := &call{proposal: p, ID: newID(), ControllerID: l.ControllerID, Epoch: l.Epoch, Target: target}
 	l.Calls = append(l.Calls, c)
 	l.transition(t, c, pending, 5*time.Minute)
 	return c, nil

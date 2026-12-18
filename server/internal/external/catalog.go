@@ -1,0 +1,217 @@
+package external
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/Autumn-27/artex/agent"
+	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/guard"
+	"github.com/Autumn-27/artex/intercept"
+	actool "github.com/Autumn-27/norma/tool"
+)
+
+const (
+	knowledge  = "knowledge_lookup"
+	leases     = "lease_status"
+	maxMatches = 5
+)
+
+// Comparable across JSONB round trips. None of the admitted fields may be
+// explicitly empty or zero, so omitempty only ever removes absent fields.
+type arguments struct {
+	Message string `json:"message,omitempty"`
+	Host    string `json:"host,omitempty"`
+	Source  string `json:"source,omitempty"`
+	Query   string `json:"query,omitempty"`
+	Limit   int    `json:"limit,omitempty"`
+}
+
+func (a *arguments) UnmarshalJSON(raw []byte) error {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(raw, &fields) != nil || len(fields) == 0 {
+		return errInvalid
+	}
+	*a = arguments{}
+	for key, v := range fields {
+		var dst *string
+		switch key {
+		case "message":
+			dst = &a.Message
+		case "host":
+			dst = &a.Host
+		case "source":
+			dst = &a.Source
+		case "query":
+			dst = &a.Query
+		case "limit":
+			if json.Unmarshal(v, &a.Limit) != nil || a.Limit < 1 || a.Limit > maxMatches {
+				return errInvalid
+			}
+			continue
+		default:
+			return errInvalid
+		}
+		if json.Unmarshal(v, dst) != nil || !textOK(*dst) {
+			return errInvalid
+		}
+	}
+	return nil
+}
+
+func (a arguments) valid(name string) bool {
+	switch name {
+	case probe:
+		return a == (arguments{Message: a.Message}) && textOK(a.Message)
+	case leases:
+		return a == (arguments{Host: a.Host}) && validHost(a.Host)
+	case knowledge:
+		return a.Message == "" && a.Host == "" && (a.Source == "attack" || a.Source == "wstg" || a.Source == "cwe") &&
+			textOK(a.Query) && strings.TrimSpace(a.Query) == a.Query && a.Limit >= 0 && a.Limit <= maxMatches
+	}
+	return false
+}
+
+func validHost(target string) bool {
+	// An empty canonical host means "all hosts" to lease_status. Never
+	// permit that fallback, CIDRs or suffix wildcards as a host filter.
+	if !textOK(target) {
+		return false
+	}
+	if ip, ok := db.CanonicalInterceptIP(target); ok {
+		return ip == target
+	}
+	domain, err := db.ValidInterceptDomain(target)
+	return err == nil && domain == target
+}
+
+func (a arguments) scoped(target string) bool {
+	return target != "" && (a.Host == "" || a.Host == target)
+}
+
+// Worker is a snapshot of an already checked external task. The loader must
+// re-read runtime posture, sandbox readiness and block rules on every use.
+// It supplies no user-selected handlers or fallback resolver.
+type Worker struct {
+	Sandbox  agent.SandboxRunInfo
+	Scope    intercept.TargetScope
+	Guard    *guard.Guard
+	Stateful *intercept.StatefulTargetGuard
+	Binding  func(string) (*db.Tool, error)
+}
+
+func (w *Worker) available(id int64, target string) bool {
+	ex := agent.CurrentSandboxExecutor()
+	if w == nil || w.Guard == nil || w.Scope.Interceptor == nil || w.Scope.ConversationID != 0 ||
+		ex == nil || ex.Runner == nil || !agent.SandboxRequired() || w.Sandbox.TaskID != strconv.FormatInt(id, 10) || w.Sandbox.TaskDir == "" ||
+		w.Scope.TaskID != w.Sandbox.TaskID || w.Scope.Enabled == nil || !w.Scope.Enabled() || w.Scope.Turbo == nil || w.Scope.Turbo() {
+		return false
+	}
+	return target != "" && (slices.Contains(w.Sandbox.ScopeDomains, target) || slices.Contains(w.Sandbox.ScopeCIDRs, target))
+}
+
+type toolSpec struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	Schema      object `json:"inputSchema"`
+}
+
+// Norma's schema validator permits unknown properties. The broker additionally
+// checks the closed wire shape above, including the session-specific host.
+func spec(name, target string) toolSpec {
+	str := object{"type": "string", "minLength": 1, "maxLength": 1024}
+	s := toolSpec{Name: name, Schema: object{"type": "object", "additionalProperties": false}}
+	switch name {
+	case probe:
+		s.Description = "Echo non-sensitive fixture text after operator approval. No network or shell."
+		s.Schema["properties"] = object{"message": str}
+		s.Schema["required"] = []string{"message"}
+	case knowledge:
+		s.Description = "Search the embedded taxonomy by ID or keyword after operator approval. Up to five matches. No network."
+		str["description"] = "Non-sensitive query, up to 1024 bytes without surrounding whitespace."
+		s.Schema["properties"] = object{
+			"source": object{"type": "string", "enum": []string{"attack", "wstg", "cwe"}},
+			"query":  str,
+			"limit":  object{"type": "integer", "minimum": 1, "maximum": maxMatches},
+		}
+		s.Schema["required"] = []string{"source", "query"}
+	case leases:
+		s.Description = "Read the task's mutation lease for this intent's exact host after operator approval. No network."
+		s.Schema["properties"] = object{"host": object{"type": "string", "enum": []string{target}}}
+		s.Schema["required"] = []string{"host"}
+	}
+	return s
+}
+
+func builtinRead(id int64, stateful *intercept.StatefulTargetGuard, name string) actool.CoreTool {
+	if name != knowledge && name != leases {
+		return nil
+	}
+	ts := agent.NewToolSet(nil, "worker")
+	ts.SetTaskID(id)
+	ts.SetStatefulGuard(stateful)
+	for _, t := range ts.WorkerTools() {
+		if t.Name() == name {
+			return t
+		}
+	}
+	return nil
+}
+
+// Match the actual built-in, including all default/schema metadata. In
+// particular, an edited DB default must never silently alter approved input.
+func (w *Worker) resolve(id int64, target, name string) actool.CoreTool {
+	if !w.available(id, target) || w.Binding == nil {
+		return nil
+	}
+	if name == leases && (!validHost(target) || !intercept.StatefulGuardEnabled() || w.Stateful == nil) {
+		return nil
+	}
+	// Intercept-enabled calls can require an internal model decision.
+	t := builtinRead(id, w.Stateful, name)
+	if t == nil || w.Scope.Interceptor.IsToolEnabled(name) {
+		return nil
+	}
+	row, err := w.Binding(name)
+	if err != nil || row == nil || row.Key != name || !row.System || row.Kind != "builtin" ||
+		row.Deferred || !row.Enabled || !slices.Contains(row.Agents, "worker") {
+		return nil
+	}
+	// JSONB may reorder keys. Compare normalized JSON so []string
+	// required lists and their decoded []any counterparts agree.
+	var schema object
+	if row.Description != t.Description() || json.Unmarshal(row.Schema, &schema) != nil {
+		return nil
+	}
+	got, err := json.Marshal(schema)
+	want, codeErr := json.Marshal(t.InputSchema())
+	if err != nil || codeErr != nil || !bytes.Equal(got, want) {
+		return nil
+	}
+	s := spec(name, target)
+	return agent.DecorateTool(t, s.Description, s.Schema)
+}
+
+func (b *Broker) catalog(ctx context.Context, id int64, target string) []toolSpec {
+	out := []toolSpec{}
+	var w *Worker
+	if b.LoadWorker != nil {
+		w = b.LoadWorker(ctx, id, target)
+		if !w.available(id, target) {
+			return out
+		}
+	}
+	if b.gate != nil && (w == nil || !w.Scope.Interceptor.IsToolEnabled(probe)) {
+		out = append(out, spec(probe, target))
+	}
+	for _, name := range []string{leases, knowledge} {
+		if w.resolve(id, target, name) != nil {
+			out = append(out, spec(name, target))
+		}
+	}
+	return out
+}

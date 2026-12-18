@@ -24,11 +24,20 @@ type WorkerToolGate func(ctx context.Context, name string, input json.RawMessage
 const workerToolDenied = "worker tool authorization denied"
 
 // WorkerToolPolicy pairs a single-use catalog with its approval callback.
-// Both fields belong to the same Norma operation.
+// All fields belong to the same Norma operation.
 type WorkerToolPolicy struct {
 	Tools      []actool.CoreTool
 	CanUseTool permission.CanUseTool
+	// BeforeCall optionally commits a durable start after the last veto,
+	// immediately before entering the handler. Set it before giving the
+	// policy to Norma. An uncertain commit must return false.
+	BeforeCall func(context.Context) bool
+	returned   atomic.Bool
 }
+
+// Returned distinguishes a handler receipt (including a tool error) from
+// Norma's synthetic errors on denial, panic or interruption.
+func (p *WorkerToolPolicy) Returned() bool { return p.returned.Load() }
 
 // GuardWorkerTools adds a mandatory, live check to an already resolved,
 // sandboxed worker catalog for one operation. Only use the returned tools
@@ -56,9 +65,9 @@ func GuardWorkerTools(ctx context.Context, resolved []actool.CoreTool, gate Work
 			return nil, errors.New("invalid or duplicate worker tool name")
 		}
 		seen[name] = true
-		policy.Tools = append(policy.Tools, &gatedWorkerTool{
-			CoreTool: t, name: name, binding: binding, gate: gate, next: next,
-		})
+		policy.Tools = append(policy.Tools, guardPanic(&gatedWorkerTool{
+			CoreTool: t, name: name, binding: binding, gate: gate, next: next, policy: policy,
+		}))
 	}
 	if approve != nil {
 		policy.CanUseTool = func(ctx context.Context, name string, input json.RawMessage, pc permission.Context) permission.Decision {
@@ -160,6 +169,7 @@ type gatedWorkerTool struct {
 	binding workerSandboxBinding
 	gate    WorkerToolGate
 	next    *atomic.Pointer[workerToolStep]
+	policy  *WorkerToolPolicy
 }
 
 // Pin the name used for the binding and for the gate. Intentionally do not
@@ -181,13 +191,21 @@ func (t *gatedWorkerTool) permitted(ctx context.Context, input json.RawMessage) 
 	return err == nil && allowed && ctx.Err() == nil && CurrentSandboxExecutor() == t.binding.executor
 }
 
-func (t *gatedWorkerTool) CheckPermissions(ctx context.Context, input json.RawMessage, pc permission.Context) permission.Decision {
+func (t *gatedWorkerTool) CheckPermissions(ctx context.Context, input json.RawMessage, pc permission.Context) (decision permission.Decision) {
 	step := t.next.Swap(nil)
+	// Norma runs permission checks on its executor goroutine. A failing
+	// live dependency must not crash the process or leave a grant behind.
+	defer func() {
+		if recover() != nil {
+			t.next.Store(nil)
+			decision = permission.Denied(workerToolDenied)
+		}
+	}()
 	if !step.canCheck(t.name, input) || !t.permitted(ctx, input) {
 		// Norma only honors hard denials when rechecking an approval edit.
 		return permission.Denied(workerToolDenied)
 	}
-	decision := t.CoreTool.CheckPermissions(ctx, bytes.Clone(input), pc)
+	decision = t.CoreTool.CheckPermissions(ctx, bytes.Clone(input), pc)
 	switch {
 	case decision.Behavior == permission.Deny:
 		return decision
@@ -215,5 +233,10 @@ func (t *gatedWorkerTool) Call(ctx context.Context, input json.RawMessage, tc *a
 		tc == nil || tc.ToolUseID == "" || tc.Tasks != nil || !t.permitted(ctx, effective) {
 		return actool.Errorf(workerToolDenied), nil
 	}
-	return t.CoreTool.Call(ctx, effective, tc)
+	if start := t.policy.BeforeCall; start != nil && (!start(ctx) || !t.binding.current(ctx)) {
+		return actool.Errorf(workerToolDenied), nil
+	}
+	result, err := t.CoreTool.Call(ctx, effective, tc)
+	t.policy.returned.Store(true)
+	return result, err
 }
