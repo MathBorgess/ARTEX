@@ -2,7 +2,9 @@ package server
 
 import (
 	"net/http"
+	"strings"
 
+	"github.com/Autumn-27/artex/server/internal/external"
 	"github.com/Autumn-27/artex/server/perm"
 )
 
@@ -28,7 +30,23 @@ func (s *Server) handle(mux *apiMux, pattern string, p perm.Perm, h http.Handler
 	mux.HandleFunc(pattern, h)
 }
 
-// requirePerm runs after requireAuth and applies the permission recorded for
+// routeAuth selects the credential family using the exact registered pattern.
+// A controller never gets a Principal or passes operator authentication.
+func (s *Server) routeAuth(mux *apiMux) http.Handler {
+	checked := s.requirePerm(mux)
+	operator := s.requireAuth(checked)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(extractToken(r), external.Prefix) {
+			if _, pattern := mux.Handler(r); mux.perms[pattern] == perm.Controller {
+				checked.ServeHTTP(w, r)
+				return
+			}
+		}
+		operator.ServeHTTP(w, r)
+	})
+}
+
+// requirePerm runs after credential selection and applies the permission recorded for
 // the pattern that would serve the request:
 //   - no recorded permission: 403, so a route added with a plain HandleFunc
 //     call is denied instead of served;
@@ -45,6 +63,12 @@ func (s *Server) requirePerm(mux *apiMux) http.Handler {
 		if _, pattern := mux.Handler(r); pattern != "" {
 			switch p := mux.perms[pattern]; p {
 			case perm.Public:
+			case perm.Controller:
+				// The broker checks the hashed credential and current lease atomically.
+				if !strings.HasPrefix(extractToken(r), external.Prefix) {
+					writeAuthError(w, errInvalidSession)
+					return
+				}
 			case perm.Authenticated:
 				if _, ok := requestPrincipal(r); !ok {
 					pr, err := s.authenticate(r)

@@ -1,0 +1,513 @@
+package external
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"io"
+	"maps"
+	"net/http"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+)
+
+const Prefix = "artex_ext_"
+
+type Broker struct {
+	store store
+	ctx   context.Context
+	gate  Gate
+	// Test seam for a crash between the durable start and receipt.
+	echo func(string) string
+}
+
+func New(ctx context.Context, db *sql.DB, gate Gate) *Broker {
+	return &Broker{store: postgres{db}, ctx: ctx, gate: gate, echo: func(s string) string { return s }}
+}
+
+const base = "/api/external/tasks/{task_id}"
+const worker = base + "/workers/{worker_id}"
+const panel = "/api/tasks/{task_id}/external"
+
+// Register keeps all HTTP routes behind the host's permission registry.
+// operator is empty for a controller; the two credentials are never interchangeable.
+func (b *Broker) Register(register func(pattern string, operator bool, h func(http.ResponseWriter, *http.Request, string))) {
+	for pattern, op := range map[string]string{
+		"POST " + panel + "/credentials":                          "issue",
+		"DELETE " + panel + "/credentials":                        "revoke",
+		"POST " + panel + "/instructions":                         "enqueue",
+		"GET " + panel + "/state":                                 "state",
+		"GET " + panel + "/activity":                              "activity",
+		"POST " + panel + "/calls/{call_id}/decision":             "decision",
+		"POST " + base + "/controllers":                           "attach",
+		"POST " + base + "/controllers/{controller_id}/heartbeat": "heartbeat",
+		"POST " + base + "/controllers/{controller_id}/detach":    "detach",
+		"GET " + base + "/state":                                  "state",
+		"POST " + base + "/intents":                               "intent",
+		"POST " + base + "/intents/{intent_id}/transition":        "transition",
+		"POST " + base + "/workers":                               "open",
+		"POST " + worker + "/close":                               "close",
+		"GET " + worker + "/tools":                                "tools",
+		"POST " + worker + "/calls/echo":                          "submit",
+		"GET " + worker + "/calls/status":                         "status",
+		"POST " + worker + "/calls/{call_id}/cancel":              "cancel",
+		"GET " + base + "/instructions":                           "poll",
+		"POST " + base + "/instructions/{instruction_id}/ack":     "ack",
+		"GET " + base + "/activity":                               "activity",
+	} {
+		operator := strings.Contains(pattern, panel)
+		register(pattern, operator, func(w http.ResponseWriter, r *http.Request, actor string) {
+			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("Content-Type", "application/json")
+			if operator != (actor != "") {
+				fail(w, errForbidden)
+				return
+			}
+			b.serve(w, r, actor, op)
+		})
+	}
+}
+
+func fail(w http.ResponseWriter, err error) {
+	status := 503
+	switch err {
+	case errInvalid:
+		status = 400
+	case errForbidden:
+		status = 403
+	case errConflict:
+		status = 409
+	default:
+		err = errUnavailable
+	}
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+}
+
+func numeric(s string) int64 {
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || n < 1 || strconv.FormatInt(n, 10) != s {
+		return 0
+	}
+	return n
+}
+
+type lease struct {
+	ControllerID int64 `json:"controller_id"`
+	Epoch        int64 `json:"lease_epoch"`
+}
+
+// Decode one bounded object and refuse duplicate or case-aliased keys.
+// Only arguments is nested and it has exactly one string field.
+func decode(r *http.Request, dst any) error {
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
+		q := r.URL.Query()
+		if len(q["controller_id"]) != 1 || len(q["lease_epoch"]) != 1 {
+			return errInvalid
+		}
+		l := dst.(*lease)
+		l.ControllerID = numeric(q.Get("controller_id"))
+		l.Epoch = numeric(q.Get("lease_epoch"))
+		return nil
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 16385))
+	if err != nil || len(raw) > 16384 || !utf8.Valid(raw) {
+		return errInvalid
+	}
+	d := json.NewDecoder(bytes.NewReader(raw))
+	if !uniqueObject(d, 0) {
+		return errInvalid
+	}
+	d = json.NewDecoder(bytes.NewReader(raw))
+	d.DisallowUnknownFields()
+	if d.Decode(dst) != nil || d.Decode(new(any)) != io.EOF {
+		return errInvalid
+	}
+	return nil
+}
+
+func uniqueObject(d *json.Decoder, depth int) bool {
+	tok, err := d.Token()
+	if err != nil || tok != json.Delim('{') || depth > 1 {
+		return false
+	}
+	seen := map[string]bool{}
+	for d.More() {
+		k, err := d.Token()
+		name, ok := k.(string)
+		if err != nil || !ok || name != strings.ToLower(name) || seen[name] {
+			return false
+		}
+		seen[name] = true
+		if name == "arguments" {
+			if !uniqueObject(d, depth+1) {
+				return false
+			}
+			continue
+		}
+		v, err := d.Token()
+		if _, nested := v.(json.Delim); err != nil || nested || v == nil {
+			return false
+		}
+	}
+	tok, err = d.Token()
+	return err == nil && tok == json.Delim('}')
+}
+
+type object = map[string]any
+
+func (b *Broker) serve(w http.ResponseWriter, r *http.Request, actor, op string) {
+	id := numeric(r.PathValue("task_id"))
+	if id == 0 {
+		fail(w, errInvalid)
+		return
+	}
+	// Read the complete bounded body before acquiring any PostgreSQL lock.
+	var body []byte
+	if r.Method == http.MethodPost {
+		var err error
+		body, err = io.ReadAll(io.LimitReader(r.Body, 16385))
+		if err != nil || len(body) > 16384 {
+			fail(w, errInvalid)
+			return
+		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
+	}
+	token := ""
+	var auth lease
+	if actor == "" {
+		if len(r.Header.Values("Authorization")) != 1 || !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer "+Prefix) {
+			fail(w, errForbidden)
+			return
+		}
+		token = strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if op != "attach" {
+			if r.Method == http.MethodPost {
+				if json.Unmarshal(body, &auth) != nil {
+					fail(w, errInvalid)
+					return
+				}
+				if v := r.PathValue("controller_id"); v != "" {
+					auth.ControllerID = numeric(v)
+				}
+			} else if decode(r, &auth) != nil {
+				fail(w, errInvalid)
+				return
+			}
+		}
+	}
+	var out any
+	var start *call
+	var rejected error
+	err := b.store.update(r.Context(), id, func(t task, l *ledger) error {
+		if actor == "" && (!l.valid(t, token) || op != "attach" && (auth.ControllerID != l.ControllerID || auth.Epoch != l.Epoch || l.Identity.SessionID == "")) {
+			return errForbidden
+		}
+		before := len(l.Events)
+		l.sweep(t)
+		swept := len(l.Events) > before
+		var err error
+		out, err = l.handle(t, r, actor, op)
+		// Even a refused late approval must durably expire the proposal.
+		if err != nil && swept {
+			rejected = err
+			return nil
+		}
+		if err == nil && op == "decision" {
+			c := out.(*call)
+			if c.State == checking {
+				copy := *c
+				start = &copy
+			}
+		}
+		return err
+	})
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	if rejected != nil {
+		fail(w, rejected)
+		return
+	}
+	if start != nil {
+		go b.execute(id, *start)
+	}
+	if op == "submit" || start != nil {
+		w.WriteHeader(http.StatusAccepted)
+	}
+	_ = json.NewEncoder(w).Encode(out)
+}
+
+func (l *ledger) handle(t task, r *http.Request, actor, op string) (any, error) {
+	path := func(k string) int64 { return numeric(r.PathValue(k)) }
+	q := r.URL.Query()
+	controller := func() object {
+		return object{"controller_id": l.ControllerID, "lease_epoch": l.Epoch, "expires_at": l.LeaseEnd, "controller": l.Identity}
+	}
+	switch op {
+	case "issue", "revoke", "detach":
+		if op == "detach" {
+			var a struct {
+				Epoch int64 `json:"lease_epoch"`
+			}
+			if decode(r, &a) != nil {
+				return nil, errInvalid
+			}
+		}
+		if op == "issue" && (!t.Active || len(t.Scope) == 0 || l.Epoch >= maxItems) {
+			return nil, errConflict
+		}
+		if l.TokenHash != "" {
+			l.LeaseEnd = t.Now
+			l.TokenHash = ""
+			l.sweep(t)
+			for _, i := range l.Intents {
+				i.Closed = true
+			}
+			l.record(t, "revoked", actor, nil, nil, 0)
+		}
+		if op != "issue" {
+			return object{"revoked": true}, nil
+		}
+		token := Prefix + rand.Text() + rand.Text()
+		l.TokenHash = digest(token)
+		l.Grant = maps.Clone(t.Scope)
+		l.ControllerID = newID()
+		l.Epoch++
+		l.Identity = identity{}
+		l.LeaseEnd = t.Now.Add(time.Hour)
+		l.record(t, "issued", actor, nil, nil, 0)
+		return object{"token": token, "expires_at": l.LeaseEnd}, nil
+	case "attach":
+		var a identity
+		if decode(r, &a) != nil || !identifier(a.Harness) || !identifier(a.SessionID) || !optionalID(a.Model) || !optionalID(a.Version) || !optionalID(a.ModelSource) {
+			return nil, errInvalid
+		}
+		if l.Identity.SessionID != "" && l.Identity != a {
+			return nil, errConflict
+		}
+		if l.Identity.SessionID == "" {
+			l.Identity = a
+			l.record(t, "attached", "", nil, nil, 0)
+		}
+		return controller(), nil
+	case "heartbeat":
+		var a struct {
+			Epoch int64 `json:"lease_epoch"`
+		}
+		if decode(r, &a) != nil {
+			return nil, errInvalid
+		}
+		return controller(), nil
+	case "state":
+		result := controller()
+		result["active"] = t.Active
+		scope := maps.Clone(t.Scope)
+		maps.DeleteFunc(scope, func(v string, _ bool) bool { return !l.Grant[v] })
+		result["scope"] = slices.Sorted(maps.Keys(scope))
+		result["lease_valid"] = l.TokenHash != "" && t.Now.Before(l.LeaseEnd)
+		result["call_limit"] = maxCalls
+		result["calls_remaining"] = maxCalls - len(l.Calls)
+		result["intents"] = l.Intents
+		result["worker_limit"] = 1
+		result["calls"] = l.Calls
+		if actor != "" {
+			result["instructions"] = l.Instructions
+		}
+		return result, nil
+	case "intent":
+		var a struct {
+			lease
+			Purpose string `json:"purpose"`
+			Target  string `json:"target"`
+			Session string `json:"session_id"`
+			Source  int64  `json:"source_id"`
+		}
+		if decode(r, &a) != nil || !identifier(a.Session) || !textOK(a.Purpose) || a.Source < 0 {
+			return nil, errInvalid
+		}
+		if !t.Active || !l.Grant[a.Target] || !t.Scope[a.Target] {
+			return nil, errForbidden
+		}
+		if len(l.Intents) >= maxItems {
+			return nil, errConflict
+		}
+		i := &intent{ID: newID(), ControllerID: l.ControllerID, SessionID: a.Session, Target: a.Target, Purpose: a.Purpose, SourceID: a.Source}
+		l.Intents = append(l.Intents, i)
+		l.record(t, "intent_created", "", i, nil, 0)
+		return i, nil
+	case "open":
+		var a struct {
+			lease
+			ID      int64  `json:"intent_id"`
+			Session string `json:"session_id"`
+			Model   string `json:"model"`
+		}
+		if decode(r, &a) != nil || !optionalID(a.Model) {
+			return nil, errInvalid
+		}
+		i := l.lookupIntent(a.ID)
+		if !l.eligible(t, i) || i.SessionID != a.Session {
+			return nil, errForbidden
+		}
+		if i.WorkerID != 0 && i.Model == a.Model {
+			return i, nil
+		}
+		for _, other := range l.Intents {
+			if !other.Closed && other.WorkerID != 0 {
+				return nil, errConflict
+			}
+		}
+		i.WorkerID = newID()
+		i.Model = a.Model
+		l.record(t, "worker_opened", "", i, nil, 0)
+		return i, nil
+	case "tools":
+		i := l.lookupIntent(numeric(q.Get("intent_id")))
+		if !l.eligible(t, i) || i.WorkerID == 0 || i.WorkerID != path("worker_id") {
+			return nil, errForbidden
+		}
+		return object{"tools": []object{{"name": probe, "description": "Echo non-sensitive fixture data after operator approval. No network or shell.", "inputSchema": object{"type": "object", "required": []string{"message"}, "additionalProperties": false, "properties": object{"message": object{"type": "string", "minLength": 1, "maxLength": 1024}}}}}}, nil
+	case "submit":
+		var a struct {
+			lease
+			proposal
+		}
+		if decode(r, &a) != nil || a.WorkerID != 0 {
+			return nil, errInvalid
+		}
+		a.WorkerID = path("worker_id")
+		return l.submit(t, a.proposal)
+	case "status":
+		id, key := numeric(q.Get("call_id")), q.Get("request_key")
+		if (id == 0) == (key == "") {
+			return nil, errInvalid
+		}
+		for _, c := range l.Calls {
+			if c.WorkerID == path("worker_id") && c.IntentID == numeric(q.Get("intent_id")) && (c.ID == id || c.RequestKey == key) {
+				return c, nil
+			}
+		}
+		return nil, errForbidden
+	case "decision":
+		var a struct {
+			Decision string `json:"decision"`
+		}
+		if decode(r, &a) != nil || (a.Decision != "approve" && a.Decision != "deny") {
+			return nil, errInvalid
+		}
+		c := l.lookupCall(path("call_id"))
+		if c == nil || c.State != pending {
+			return nil, errConflict
+		}
+		c.Decision = a.Decision
+		c.Operator = actor
+		if a.Decision == "deny" {
+			l.transition(t, c, denied, 0)
+		} else {
+			l.transition(t, c, checking, 15*time.Second)
+		}
+		return c, nil
+	case "cancel", "transition", "close":
+		var a struct {
+			lease
+			ID     int64  `json:"intent_id"`
+			Action string `json:"action"`
+			Reason string `json:"reason"`
+		}
+		if decode(r, &a) != nil || !textOK(a.Reason) {
+			return nil, errInvalid
+		}
+		if op == "transition" {
+			a.ID = path("intent_id")
+			if a.Action != "complete" && a.Action != "cancel" {
+				return nil, errInvalid
+			}
+		}
+		i := l.lookupIntent(a.ID)
+		if i == nil || i.ControllerID != l.ControllerID || (op != "transition" && (i.WorkerID == 0 || i.WorkerID != path("worker_id"))) {
+			return nil, errForbidden
+		}
+		if op == "cancel" {
+			c := l.lookupCall(path("call_id"))
+			if c == nil || c.IntentID != i.ID || c.State != pending && c.State != checking {
+				return nil, errConflict
+			}
+			l.transition(t, c, "cancelled", 0)
+			return c, nil
+		}
+		if i.Closed {
+			return i, nil
+		}
+		if l.busy() && i.WorkerID != 0 {
+			return nil, errConflict
+		}
+		i.Closed = true
+		l.record(t, "closed", "", i, nil, 0)
+		return i, nil
+	case "enqueue":
+		var a struct {
+			Text string `json:"text"`
+		}
+		if decode(r, &a) != nil || !textOK(a.Text) {
+			return nil, errInvalid
+		}
+		if len(l.Instructions) >= maxItems {
+			return nil, errConflict
+		}
+		m := &instruction{ID: newID(), Text: a.Text, Cursor: len(l.Instructions) + 1}
+		l.Instructions = append(l.Instructions, m)
+		l.record(t, "enqueued", actor, nil, nil, m.ID)
+		return m, nil
+	case "ack":
+		var a lease
+		if decode(r, &a) != nil {
+			return nil, errInvalid
+		}
+		for _, m := range l.Instructions {
+			if m.ID == path("instruction_id") {
+				if !m.Acked {
+					m.Acked = true
+					l.record(t, "acked", "", nil, nil, m.ID)
+				}
+				return m, nil
+			}
+		}
+		return nil, errForbidden
+	case "activity", "poll":
+		cursor, limit := int(numeric(q.Get("cursor"))), int(numeric(q.Get("limit")))
+		if q.Has("cursor") && cursor == 0 && q.Get("cursor") != "0" || q.Has("limit") && (limit == 0 || limit > 100) {
+			return nil, errInvalid
+		}
+		if limit == 0 {
+			limit = 25
+		}
+		if op == "activity" {
+			if cursor > len(l.Events) {
+				return nil, errInvalid
+			}
+			end := min(len(l.Events), cursor+limit)
+			return object{"events": l.Events[cursor:end], "next_cursor": end}, nil
+		}
+		items := []*instruction{}
+		for _, m := range l.Instructions {
+			if m.Cursor > cursor && !m.Acked {
+				items = append(items, m)
+				cursor = m.Cursor
+				if len(items) == limit {
+					break
+				}
+			}
+		}
+		return object{"instructions": items, "next_cursor": cursor, "untrusted": true}, nil
+	}
+	return nil, errors.New("unknown operation")
+}
+func optionalID(s string) bool { return s == "" || identifier(s) }

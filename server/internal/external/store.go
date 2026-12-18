@@ -1,0 +1,117 @@
+// Package external implements a closed, offline worker protocol. It cannot
+// resolve agent, command, skill or MCP tools from a user-supplied name.
+package external
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"strconv"
+	"time"
+)
+
+type task struct {
+	ID     int64
+	Active bool
+	Scope  map[string]bool
+	Now    time.Time
+}
+
+// A transaction holds the task row through the ledger and activity writes.
+// Never perform a runner check, hook or tool invocation under this lock.
+type store interface {
+	update(context.Context, int64, func(task, *ledger) error) error
+}
+
+type postgres struct{ db *sql.DB }
+
+func (p postgres) update(ctx context.Context, id int64, fn func(task, *ledger) error) error {
+	if p.db == nil {
+		return errUnavailable
+	}
+	tx, err := p.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	t := task{ID: id, Scope: map[string]bool{}}
+	var exp int64
+	var mode string
+	err = tx.QueryRowContext(ctx, `SELECT exploration_id, control_mode,
+   status IN ('created','running') AND NOT paused AND NOT queued
+   AND target_gate AND NOT target_gate_opt_out AND NOT turbo AND (deadline_at IS NULL OR deadline_at > clock_timestamp())
+   FROM tasks WHERE id=$1 AND deleted_at IS NULL AND archived_at IS NULL FOR UPDATE`, id).Scan(&exp, &mode, &t.Active)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && mode != "external" {
+		return errForbidden
+	}
+	if err != nil {
+		return err
+	}
+	// Only explicit, operator-approved roots. An inferred coverage entry is
+	// never authority. This slice permits exact matches, no suffix expansion.
+	rows, err := tx.QueryContext(ctx, `SELECT pattern FROM task_intercept_rules
+ WHERE task_id=$1 AND enabled AND action='allow' AND kind IN ('exact_domain','exact_ip','cidr','domain_suffix')
+ ORDER BY id LIMIT 129 FOR SHARE`, id)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var v string
+		if err = rows.Scan(&v); err != nil {
+			return err
+		}
+		if v != "" {
+			t.Scope[v] = true
+		}
+	}
+	if err = rows.Err(); err != nil {
+		return err
+	}
+	if len(t.Scope) > 128 {
+		t.Active = false
+	}
+	var raw []byte
+	var l ledger
+	err = tx.QueryRowContext(ctx, `SELECT ledger FROM external_broker WHERE task_id=$1`, id).Scan(&raw)
+	if err == nil {
+		if err = json.Unmarshal(raw, &l); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if err = tx.QueryRowContext(ctx, `SELECT clock_timestamp()`).Scan(&t.Now); err != nil {
+		return err
+	}
+	prev := len(l.Events)
+	if err = fn(t, &l); err != nil {
+		return err
+	}
+	if len(l.Events) == prev {
+		return tx.Commit()
+	} // reads and idempotent replays
+	for _, ev := range l.Events[prev:] {
+		meta, err := json.Marshal(ev)
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `INSERT INTO activity
+ (exploration_id,worker,kind,tool,tool_use_id,summary,metadata,created_at)
+ VALUES ($1,$2,'external',$3,$4,$5,$6::jsonb,$7)`, exp, "external:"+strconv.FormatInt(ev.WorkerID, 10), ev.Tool, strconv.FormatInt(ev.CallID, 10), ev.Kind, string(meta), ev.At)
+		if err != nil {
+			return err
+		}
+	}
+	body, err := json.Marshal(l)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO external_broker(task_id,ledger) VALUES($1,$2::jsonb)
+ ON CONFLICT(task_id) DO UPDATE SET ledger=EXCLUDED.ledger`, id, string(body))
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
+}
