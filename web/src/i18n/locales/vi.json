@@ -3033,6 +3033,7 @@
   "Use 1–1024 bytes of synthetic text. Never include secrets.": "Dùng 1–1024 byte văn bản giả lập. Không đưa thông tin bí mật vào.",
   "Expires at": "Hết hạn lúc",
   "Controller ID": "ID bộ điều khiển",
+  "Replay shows recorded events only. Select Live to see current approval decisions.": "Chế độ phát lại chỉ hiển thị các sự kiện đã ghi. Chọn Trực tiếp để xem các quyết định phê duyệt hiện tại.",
   "Valid lease": "Quyền thuê còn hiệu lực",
   "Task active": "Tác vụ đang hoạt động",
   "Calls remaining": "Số lượt gọi còn lại",

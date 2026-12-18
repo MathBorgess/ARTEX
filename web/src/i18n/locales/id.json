@@ -3033,6 +3033,7 @@
   "Use 1–1024 bytes of synthetic text. Never include secrets.": "Gunakan 1–1024 byte teks sintetis. Jangan sertakan rahasia.",
   "Expires at": "Kedaluwarsa pada",
   "Controller ID": "ID pengontrol",
+  "Replay shows recorded events only. Select Live to see current approval decisions.": "Pemutaran ulang hanya menampilkan peristiwa yang tercatat. Pilih Live untuk melihat keputusan persetujuan saat ini.",
   "Valid lease": "Masa sewa valid",
   "Task active": "Tugas aktif",
   "Calls remaining": "Sisa panggilan",

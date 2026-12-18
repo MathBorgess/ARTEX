@@ -389,6 +389,8 @@ export type TaskJepaView = {
   surprises: TaskJepaSurprise[];
 };
 
+export const EXTERNAL_ACTIVITY_LIMIT = 100;
+
 function externalPath(id: string) {
   return `/tasks/${encodeURIComponent(id)}/external`;
 }
@@ -487,7 +489,7 @@ export const api = {
     http<ExternalHarness>(`${externalPath(id)}/state`, { signal, cache: "no-store" }),
   externalActivity: (id: string, cursor = 0, signal?: AbortSignal) =>
     http<{ events: ExternalEvent[] | null; next_cursor: number }>(
-      `${externalPath(id)}/activity?cursor=${cursor}&limit=100`,
+      `${externalPath(id)}/activity?cursor=${cursor}&limit=${EXTERNAL_ACTIVITY_LIMIT}`,
       { signal, cache: "no-store" },
     ),
   issueExternalCredential: (id: string) =>

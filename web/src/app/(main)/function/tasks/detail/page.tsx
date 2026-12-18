@@ -53,9 +53,11 @@ import { setVisibleInterval } from "@/lib/polling";
 import type { LLMProfile, Task } from "@/lib/types";
 
 import { ExternalSessions } from "./_components/external-sessions";
+import { ExternalVisual } from "./_components/external-visual";
 import { ScopeApprovalBanner } from "./_components/scope-approval-banner";
 import { initialTaskDetailState, taskDetailReducer } from "./_state/task-detail.reducer";
 import { initTaskLLMControlState, type TaskLLMDraft, taskLLMControlReducer } from "./_state/task-llm-control.reducer";
+import { useExternalLedger } from "./_state/use-external-ledger";
 import { AssetsTab } from "./_tabs/assets-tab";
 import { BroadcastTab } from "./_tabs/broadcast-tab";
 import { CoverageGraphTab } from "./_tabs/coverage-graph-tab";
@@ -260,6 +262,9 @@ function TaskDetail({ id }: { id: string }) {
     "sessions",
     TABS.map((tab) => tab.value),
   );
+  const external = task?.control_mode === "external";
+  const ledger = useExternalLedger(external && ["sessions", "graph", "broadcast"].includes(tab) ? id : undefined);
+  const [cursor, seek] = React.useState<number>();
   const { pendingSummary, profiles } = state;
   const interceptPendingCount = pendingSummary.total;
   const archiving = state.requests.archive.pending;
@@ -404,7 +409,6 @@ function TaskDetail({ id }: { id: string }) {
     );
   }
 
-  const external = task.control_mode === "external";
   const completed = task.status === "done";
   const terminal = ["done", "failed", "timeout"].includes(task.status);
   const archiveLifecycleEligible = terminal || paused || task.status === "paused";
@@ -576,7 +580,7 @@ function TaskDetail({ id }: { id: string }) {
                   {snapshotError}
                 </p>
               )}
-              <ExternalSessions task={task} stale={!!snapshotError} />
+              <ExternalSessions {...ledger} task={task} stale={!!snapshotError} />
             </>
           ) : (
             <SessionsTab taskId={id} taskPaused={task.status === "paused"} pendingIntercepts={pendingSummary.agents} />
@@ -586,10 +590,18 @@ function TaskDetail({ id }: { id: string }) {
           <OverviewTab taskId={id} external={external} />
         </TabsContent>
         <TabsContent value="graph" className="mt-0">
-          <GraphTab taskId={id} />
+          {external ? (
+            <ExternalVisual {...ledger} view="graph" cursor={cursor} seek={seek} stale={!!snapshotError} />
+          ) : (
+            <GraphTab taskId={id} />
+          )}
         </TabsContent>
         <TabsContent value="broadcast" className="mt-0">
-          <BroadcastTab taskId={id} />
+          {external ? (
+            <ExternalVisual {...ledger} view="broadcast" cursor={cursor} seek={seek} stale={!!snapshotError} />
+          ) : (
+            <BroadcastTab taskId={id} />
+          )}
         </TabsContent>
         <TabsContent value="dreamer" className="mt-0">
           <DreamerSettings key={id} taskId={id} />
