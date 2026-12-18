@@ -3,6 +3,7 @@ package external
 import (
 	"context"
 	"encoding/json"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 )
@@ -18,8 +19,7 @@ func (b *Broker) execute(id int64, accepted call) {
 	}
 	ctx, cancel := context.WithTimeout(b.ctx, 10*time.Second)
 	defer cancel()
-	// A panic, process exit or ambiguous commit leaves checking/running in
-	// storage. Recovery only expires or quarantines it. Never re-dispatch.
+	// Recovery only expires or quarantines a call. Never re-dispatch.
 	defer func() { _ = recover() }()
 
 	// Each check reloads the exact operator-approved request. Return true
@@ -32,6 +32,7 @@ func (b *Broker) execute(id int64, accepted call) {
 			if c == nil || c.State != expected || c.proposal != accepted.proposal ||
 				c.Decision != "approve" || c.Operator == "" || c.Operator != accepted.Operator ||
 				c.ControllerID != accepted.ControllerID || c.Epoch != accepted.Epoch ||
+				!c.TaskUpdatedAt.Equal(accepted.TaskUpdatedAt) ||
 				c.Target != accepted.Target || !c.Arguments.valid(c.Tool) || !l.current(t, c) {
 				return nil
 			}
@@ -43,9 +44,25 @@ func (b *Broker) execute(id int64, accepted call) {
 		})
 		return err == nil && matched && ctx.Err() == nil
 	}
+	// If this executor attempted the start commit but lost its receipt,
+	// stop the other worker promptly. Only a still-running row can change.
+	// On process loss or storage failure the durable TTL remains the fallback.
+	var unsettled atomic.Bool
+	defer func() {
+		if !unsettled.Load() {
+			return
+		}
+		recovery, cancel := context.WithTimeout(context.WithoutCancel(b.ctx), 2*time.Second)
+		defer cancel()
+		update(recovery, running, func(t task, l *ledger, c *call) {
+			l.transition(t, c, unknown, 0)
+			l.sweep(t)
+		})
+	}()
 	live := func(ctx context.Context) bool { return update(ctx, checking, nil) }
 	start := func(ctx context.Context) bool {
 		return update(ctx, checking, func(t task, l *ledger, c *call) {
+			unsettled.Store(true)
 			l.transition(t, c, running, 10*time.Second)
 		})
 	}
@@ -87,10 +104,12 @@ func (b *Broker) execute(id int64, accepted call) {
 		if state == failed || message == "" || len(message) > maxOutput || !utf8.ValidString(message) || secret.MatchString(message) {
 			state, message = failed, "worker result unavailable"
 		}
-		update(ctx, running, func(t task, l *ledger, c *call) {
+		if update(ctx, running, func(t task, l *ledger, c *call) {
 			c.Result = &receipt{Untrusted: true, Message: message, SHA256: digest(message)}
 			c.EvidenceID = "sha256:" + c.Result.SHA256
 			l.transition(t, c, state, 0)
-		})
+		}) {
+			unsettled.Store(false)
+		}
 	}
 }

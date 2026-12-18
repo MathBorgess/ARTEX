@@ -97,8 +97,19 @@ background task manager, default tool set or internal inference.
 
 PostgreSQL serializes transitions on the task row. A bounded JSONB ledger and
 its activity projections commit together. No live hook runs under that lock.
-The task has one serial worker slot, 128 lifetime calls, 128 intents, 128
-instructions and 128 credential issuances. A task-wide request key is immutable.
+One controller can hold two workers on distinct open intents and reasoning
+sessions. Each worker accepts one pending, checking or running call at a time.
+Calls on different workers can run concurrently after individual approvals.
+Reopening the same intent, session and model returns its existing worker.
+Closing an idle worker releases its slot even while the other worker is busy.
+State reports `worker_limit`, `workers_remaining` and `reconciliation_required`.
+Use the worker IDs on open intents to identify assignments. Closed intents
+retain their IDs for history. A pause preserves assignments and suspends new
+admissions. A task row update, including pause and resume between broker
+checks, expires proposals that have yet to start.
+
+The task has 128 lifetime calls, 128 intents, 128 instructions and 128
+credential issuances. A task-wide request key is immutable.
 A matching replay returns the existing receipt. Changing the arguments or
 context returns a conflict.
 
@@ -116,11 +127,14 @@ filter can withhold ordinary taxonomy prose. Large controller state responses
 set `results_omitted` and retain evidence IDs. Read individual results with
 `GET W/calls/status`.
 
-Failure to establish permission denies or expires the call. A running
-call missing its receipt after ten seconds or losing authorization becomes
-unknown on the next authorized access. No restart dispatch or automatic retry
-exists. Unknown blocks further submissions, including after rotation. There
-is no reconciliation endpoint yet.
+Failure to establish permission denies or expires the call. The broker tries
+to mark a lost receipt unknown immediately. After a crash, a running call
+missing its receipt for ten seconds or losing authorization becomes unknown
+on the next authorized access. An unknown effect expires pending and checking
+calls task-wide and blocks new worker assignments and submissions, including
+after rotation. A worker already running under a valid grant can still record
+its receipt. There is no restart dispatch, automatic retry or reconciliation
+endpoint. Human reconciliation is required.
 
 The broker uses the task activity table for panel history. It does not publish
 SSE, create exploration nodes, export the ledger in archives, implement task

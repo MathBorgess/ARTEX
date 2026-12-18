@@ -13,17 +13,17 @@ import (
 )
 
 const (
-	probe     = "echo"
-	pending   = "pending_approval"
-	checking  = "checking"
-	running   = "running"
-	unknown   = "unknown"
-	denied    = "denied"
-	failed    = "failed"
-	succeeded = "succeeded"
-	// The first iteration intentionally admits a single serial worker.
-	maxCalls = 128
-	maxItems = 128
+	probe      = "echo"
+	pending    = "pending_approval"
+	checking   = "checking"
+	running    = "running"
+	unknown    = "unknown"
+	denied     = "denied"
+	failed     = "failed"
+	succeeded  = "succeeded"
+	maxWorkers = 2
+	maxCalls   = 128
+	maxItems   = 128
 )
 
 var (
@@ -84,16 +84,17 @@ type receipt struct {
 
 type call struct {
 	proposal
-	ID           int64     `json:"call_id"`
-	ControllerID int64     `json:"controller_id"`
-	Epoch        int64     `json:"lease_epoch,omitempty"`
-	Target       string    `json:"target,omitempty"`
-	State        string    `json:"status"`
-	Expires      time.Time `json:"expires_at"`
-	Decision     string    `json:"decision,omitempty"`
-	Operator     string    `json:"operator,omitempty"`
-	Result       *receipt  `json:"result,omitempty"`
-	EvidenceID   string    `json:"evidence_id,omitempty"`
+	ID            int64     `json:"call_id"`
+	ControllerID  int64     `json:"controller_id"`
+	Epoch         int64     `json:"lease_epoch,omitempty"`
+	TaskUpdatedAt time.Time `json:"task_updated_at,omitzero"`
+	Target        string    `json:"target,omitempty"`
+	State         string    `json:"status"`
+	Expires       time.Time `json:"expires_at"`
+	Decision      string    `json:"decision,omitempty"`
+	Operator      string    `json:"operator,omitempty"`
+	Result        *receipt  `json:"result,omitempty"`
+	EvidenceID    string    `json:"evidence_id,omitempty"`
 }
 
 type event struct {
@@ -125,6 +126,10 @@ type ledger struct {
 	Instructions []*instruction
 	Calls        []*call
 	Events       []event
+
+	// Transaction-local deadline for a checking -> running commit.
+	// The durable call gets its own receipt deadline at that transition.
+	startBy time.Time
 }
 
 func (l *ledger) valid(t task, token string) bool {
@@ -170,18 +175,57 @@ func (l *ledger) record(t task, kind, actor string, i *intent, c *call, msg int6
 }
 
 func (l *ledger) transition(t task, c *call, state string, ttl time.Duration) {
+	if state == running {
+		l.startBy = c.Expires
+	}
 	c.State = state
 	c.Expires = t.Now.Add(ttl)
 	l.record(t, state, c.Operator, l.lookupIntent(c.IntentID), c, 0)
+}
+
+// A binding lock or an activity write may have waited past either worker's
+// deadline. A missing sibling receipt also invalidates this start.
+func (l *ledger) canCommitStart(now time.Time) bool {
+	if !now.Before(l.startBy) || !now.Before(l.LeaseEnd) {
+		return false
+	}
+	for _, c := range l.Calls {
+		if c.State == running && !now.Before(c.Expires) {
+			return false
+		}
+	}
+	return true
 }
 
 func (l *ledger) eligible(t task, i *intent) bool {
 	return i != nil && !i.Closed && i.ControllerID == l.ControllerID && t.Active && l.Grant[i.Target] && t.Scope[i.Target] && t.Now.Before(l.LeaseEnd) && l.Identity.SessionID != ""
 }
 
+// A temporary pause or scope change must not free a slot that could become
+// usable again. Only closing the intent releases its assignment.
+func (l *ledger) assignedWorkers() []*intent {
+	workers := make([]*intent, 0, maxWorkers)
+	for _, i := range l.Intents {
+		if !i.Closed && i.WorkerID != 0 {
+			workers = append(workers, i)
+		}
+	}
+	return workers
+}
+
 // A legacy echo proposal without a pinned target and epoch is still readable,
 // but cannot be approved under a later or inferred grant.
+func (l *ledger) ownsReceipt(c *call) bool {
+	return c.ControllerID == l.ControllerID && (c.Epoch == l.Epoch || c.Epoch == 0 && c.Target == "")
+}
+
 func (l *ledger) current(t task, c *call) bool {
+	// A pause followed by a resume between checks can leave Active true.
+	// Require fresh approval after any task edit before starting. Once
+	// running, retain the actual receipt subject to the live grant below.
+	if c.State != running && !c.TaskUpdatedAt.Equal(t.UpdatedAt) {
+		return false
+	}
 	i := l.lookupIntent(c.IntentID)
 	return l.eligible(t, i) && l.TokenHash != "" && c.ControllerID == l.ControllerID &&
 		c.Epoch == l.Epoch && c.WorkerID != 0 && c.WorkerID == i.WorkerID &&
@@ -191,6 +235,21 @@ func (l *ledger) current(t task, c *call) bool {
 // Losing a lease or missing a receipt never makes a running call retryable.
 // Sweep lazily on every authorized read/write, including after restart.
 func (l *ledger) sweep(t task) {
+	l.sweepCalls(t)
+	if l.TokenHash != "" && !t.Now.Before(l.LeaseEnd) {
+		l.closeLease(t, "lease_expired", "")
+	}
+}
+
+func (l *ledger) closeLease(t task, kind, actor string) {
+	l.TokenHash = ""
+	for _, i := range l.Intents {
+		i.Closed = true
+	}
+	l.record(t, kind, actor, nil, nil, 0)
+}
+
+func (l *ledger) sweepCalls(t task) {
 	for _, c := range l.Calls {
 		if c.State != pending && c.State != checking && c.State != running {
 			continue
@@ -204,35 +263,60 @@ func (l *ledger) sweep(t task) {
 		}
 		l.transition(t, c, state, 0)
 	}
+	// Another worker may already be approved, even ahead of the missing
+	// receipt in ledger order. Fence it before any checking -> running
+	// commit, but still collect receipts from handlers that already started.
+	if l.hasUnknown() {
+		for _, c := range l.Calls {
+			if c.State == pending || c.State == checking {
+				l.transition(t, c, "expired", 0)
+			}
+		}
+	}
 }
 
-func (l *ledger) busy() bool {
+func (l *ledger) hasUnknown() bool {
 	for _, c := range l.Calls {
-		switch c.State {
-		case pending, checking, running, unknown:
+		if c.State == unknown {
 			return true
 		}
 	}
 	return false
 }
 
-func (l *ledger) checkSubmission(t task, p proposal) (*call, error) {
-	if !identifier(p.RequestKey) || !p.Arguments.valid(p.Tool) {
-		return nil, errInvalid
+func (l *ledger) busy(workerID int64) bool {
+	for _, c := range l.Calls {
+		if c.WorkerID == workerID && (c.State == pending || c.State == checking || c.State == running) {
+			return true
+		}
 	}
+	return false
+}
+
+func (l *ledger) replay(p proposal) (*call, error) {
 	for _, c := range l.Calls {
 		if c.RequestKey == p.RequestKey {
-			if c.proposal != p || c.ControllerID != l.ControllerID {
+			if c.proposal != p || !l.ownsReceipt(c) {
 				return nil, errConflict
 			}
 			return c, nil
 		}
 	}
+	return nil, nil
+}
+
+func (l *ledger) checkSubmission(t task, p proposal) (*call, error) {
+	if !identifier(p.RequestKey) || !p.Arguments.valid(p.Tool) {
+		return nil, errInvalid
+	}
+	if c, err := l.replay(p); c != nil || err != nil {
+		return c, err
+	}
 	i := l.lookupIntent(p.IntentID)
 	if !l.eligible(t, i) || i.WorkerID == 0 || i.WorkerID != p.WorkerID || !p.Arguments.scoped(i.Target) {
 		return nil, errForbidden
 	}
-	if l.busy() || len(l.Calls) >= maxCalls {
+	if l.hasUnknown() || l.busy(p.WorkerID) || len(l.Calls) >= maxCalls {
 		return nil, errConflict
 	}
 	return nil, nil
@@ -245,7 +329,7 @@ func (l *ledger) submit(t task, p proposal, target string) (*call, error) {
 	if target == "" || l.lookupIntent(p.IntentID).Target != target {
 		return nil, errForbidden
 	}
-	c := &call{proposal: p, ID: newID(), ControllerID: l.ControllerID, Epoch: l.Epoch, Target: target}
+	c := &call{proposal: p, ID: newID(), ControllerID: l.ControllerID, Epoch: l.Epoch, TaskUpdatedAt: t.UpdatedAt, Target: target}
 	l.Calls = append(l.Calls, c)
 	l.transition(t, c, pending, 5*time.Minute)
 	return c, nil
