@@ -241,10 +241,11 @@ func (d *DB) restoreTaskArchive(
 	var taskID, expID int64
 	var state string
 	var hasDreamer bool
-	if err := tx.QueryRow(`SELECT archive.task_id,task.exploration_id,archive.state,
+	var controlMode string
+	if err := tx.QueryRow(`SELECT archive.task_id,task.exploration_id,archive.state,task.control_mode,
 archive.data_counts ? 'task_dreamer_state'
 FROM task_archives archive JOIN tasks task ON task.id=archive.task_id
-WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID, &state, &hasDreamer); err != nil {
+WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID, &state, &controlMode, &hasDreamer); err != nil {
 		return nil, err
 	}
 	if state != Restoring || taskID != snapshot.TaskID || expID != snapshot.ExplorationID {
@@ -264,6 +265,15 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 		return nil, fmt.Errorf("restore task row: expected one row: %w", err)
 	}
 	taskRow := taskRows[0]
+	// The archived stub retains the immutable control mode. Only pre-migration
+	// internal archives can legitimately omit it.
+	archivedMode, present := taskRow["control_mode"]
+	if !present {
+		archivedMode = ControlModeInternal
+	}
+	if archivedMode != controlMode {
+		return nil, fmt.Errorf("%w: task control mode mismatch", ErrTaskArchiveState)
+	}
 	categoryID, _ := jsonInt64(taskRow["category_id"])
 	if categoryID > 0 && !rowExists(tx, "task_categories", categoryID) {
 		taskRow["category_id"] = nil

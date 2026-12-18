@@ -474,7 +474,9 @@ func (e *Engine) Resume(t *Task) {
 		return
 	}
 	e.paused.Delete(t.ID)
-	t.Notify()
+	if t.internalControl() {
+		t.Notify()
+	}
 }
 
 // ResumePlanning clears the planner recovery state (planner_progress) and
@@ -482,7 +484,7 @@ func (e *Engine) Resume(t *Task) {
 // Only operator actions call it, after Resume: the resume task control (whose
 // admission resumes the task, or queues it) and resume_planning.
 func (e *Engine) ResumePlanning(t *Task) {
-	if t == nil || e.IsDeleting(t.ID) {
+	if !t.internalControl() || e.IsDeleting(t.ID) {
 		return
 	}
 	if t.Store != nil {
@@ -927,6 +929,9 @@ func (e *Engine) SetAuthoritativeAgentResolver(fn func(t *Task) (*agent.Planner,
 // resolver. nil,nil means the task is deliberately unavailable (e.g. an exhausted
 // failover chain); there is no global-pair fallback.
 func (e *Engine) snapshotFor(t *Task) (*agent.Planner, *agent.Worker) {
+	if !t.internalControl() {
+		return nil, nil
+	}
 	if e.resolve != nil {
 		p, w := e.resolve(t)
 		if (p != nil && w != nil) || e.resolveAuthoritative {
@@ -954,6 +959,9 @@ func (e *Engine) ReadyFor(t *Task) bool {
 // but no-op until an LLM is configured (so a task created while idle picks up
 // automatically once LLM is set from the UI).
 func (e *Engine) Run(ctx context.Context, t *Task) {
+	if !t.internalControl() {
+		return
+	}
 	if e.sandboxMode == sandbox.ModeRequired {
 		if e.sandboxClient == nil {
 			log.Printf("[sandbox] refusing to start task %s: runner client unavailable (ARTEX_SANDBOX=required)", t.ID)
