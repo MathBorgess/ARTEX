@@ -81,6 +81,18 @@ proposal. Any edit requires a new proposal and request key.
 | `echo` | `{"message":"fixture"}` | Returns non-sensitive fixture text in memory. |
 
 Discovery and admission require a live task, lease, worker and sandbox.
+Task-scoped stdio MCP tools are eligible only when their server is enabled and
+explicitly visible to the worker, their exact `mcp__server__tool` name is in
+the comma-separated operator setting `ARTEX_EXTERNAL_MCP_TOOLS`, and no visible
+skill gates that server. An empty setting exposes none. HTTP MCP servers run
+from the panel host and are not available through this bridge. Each MCP call
+still requires exact operator approval; a server binding alone does not approve
+its catalog. Composite tools that launch their own internal steps do not give
+ARTEX per-step receipts, so review them before adding their names.
+This allowlist is global administrator configuration. Per-task and per-worker
+MCP selection and external skill unlock are not implemented yet.
+The 16 KiB request limit also excludes large inline file and binary inputs;
+an artifact-handle or upload contract is needed before enabling those tools.
 The two reads require unedited, enabled, non-deferred system built-ins bound
 to the worker role. The host excludes intercept bindings that could require a
 model judge. The server rechecks the binding at execution and locks the

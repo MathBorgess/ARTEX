@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strconv"
+	"strings"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/guard"
@@ -26,12 +27,41 @@ func (h exactHooks) PreToolUse(ctx context.Context, name string, input []byte) (
 }
 
 func (b *Broker) runWorker(ctx context.Context, id int64, c call, input []byte, live, start func(context.Context) bool) (string, string) {
-	if b.LoadWorker == nil || len(intercept.ExtractTargets(c.Tool, input)) != 0 {
+	isMCP := strings.HasPrefix(c.Tool, "mcp__")
+	if b.LoadWorker == nil || !isMCP && len(intercept.ExtractTargets(c.Tool, input)) != 0 {
 		return "", denied
 	}
+	if isMCP {
+		for _, target := range intercept.ExtractTargets(c.Tool, input) {
+			if target.Host != c.Target {
+				return "", denied
+			}
+		}
+	}
 	w := b.LoadWorker(ctx, id, c.Target)
+	if w == nil {
+		return "", denied
+	}
 	tool := w.resolve(id, c.Target, c.Tool)
-	if tool == nil || !tool.IsReadOnly(input) || actool.ValidateInput(tool.InputSchema(), input) != nil {
+	isNative := !isMCP && tool == nil
+	if isMCP {
+		var cleanup func()
+		tool, cleanup = w.mcpTool(ctx, c.Tool)
+		if cleanup != nil {
+			defer cleanup()
+		}
+	}
+	if isNative {
+		var cleanup func()
+		tool, cleanup = w.nativeTool(ctx, c.IntentID, c.Tool)
+		if cleanup != nil {
+			defer cleanup()
+		}
+	}
+	if tool == nil || !isMCP && !isNative && !tool.IsReadOnly(input) || actool.ValidateInput(tool.InputSchema(), input) != nil {
+		return "", denied
+	}
+	if encoded, err := json.Marshal(tool.InputSchema()); err != nil || c.SchemaHash == "" || digest(string(encoded)) != c.SchemaHash {
 		return "", denied
 	}
 	ctx = agent.WithSandboxRunInfo(ctx, w.Sandbox)
@@ -45,15 +75,44 @@ func (b *Broker) runWorker(ctx context.Context, id int64, c call, input []byte, 
 			return false, nil
 		}
 		fresh := b.LoadWorker(ctx, id, c.Target)
-		if fresh.resolve(id, c.Target, name) == nil || fresh.Guard != w.Guard || fresh.Stateful != w.Stateful ||
+		if fresh == nil {
+			return false, nil
+		}
+		var bound actool.CoreTool
+		if isMCP {
+			var cleanup func()
+			bound, cleanup = fresh.mcpTool(ctx, name)
+			if cleanup != nil {
+				defer cleanup()
+			}
+		} else if isNative {
+			var cleanup func()
+			bound, cleanup = fresh.nativeTool(ctx, c.IntentID, name)
+			if cleanup != nil {
+				defer cleanup()
+			}
+		} else {
+			bound = fresh.resolve(id, c.Target, name)
+		}
+		if bound == nil || fresh.Guard != w.Guard || fresh.Stateful != w.Stateful ||
 			fresh.Scope.Interceptor != w.Scope.Interceptor || fresh.Sandbox.TaskDir != w.Sandbox.TaskDir {
+			return false, nil
+		}
+		encoded, err := json.Marshal(bound.InputSchema())
+		if err != nil || digest(string(encoded)) != c.SchemaHash {
 			return false, nil
 		}
 		return live(ctx), nil
 	}
 	// These built-in reads require the broker's human decision and must
 	// independently allow the input. No fallback approval for an unexpected Ask.
-	policy, err := agent.GuardWorkerTools(ctx, []actool.CoreTool{tool}, gate, nil)
+	var approve permission.CanUseTool
+	if isMCP || isNative {
+		approve = func(context.Context, string, json.RawMessage, permission.Context) permission.Decision {
+			return permission.Allowed()
+		}
+	}
+	policy, err := agent.GuardWorkerTools(ctx, []actool.CoreTool{tool}, gate, approve)
 	if err != nil {
 		return "", denied
 	}

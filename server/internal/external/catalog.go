@@ -21,6 +21,11 @@ const (
 	maxMatches = 5
 )
 
+var externalNativeNames = map[string]bool{
+	"list_findings": true, "list_assets": true, "search_all_worker_traces": true,
+	"get_worker_trace": true, "node_detail": true, "task_brief": true,
+}
+
 // Comparable across JSONB round trips. None of the admitted fields may be
 // explicitly empty or zero, so omitempty only ever removes absent fields.
 type arguments struct {
@@ -29,6 +34,7 @@ type arguments struct {
 	Source  string `json:"source,omitempty"`
 	Query   string `json:"query,omitempty"`
 	Limit   int    `json:"limit,omitempty"`
+	Raw     string `json:"-"`
 }
 
 func (a *arguments) UnmarshalJSON(raw []byte) error {
@@ -37,6 +43,15 @@ func (a *arguments) UnmarshalJSON(raw []byte) error {
 		return errInvalid
 	}
 	*a = arguments{}
+	// Keep third-party input as canonical JSON for durable, comparable replay.
+	// Built-ins still use the closed fields below and reject Raw.
+	if len(fields) > 0 {
+		canonical, err := json.Marshal(fields)
+		if err != nil || len(canonical) > 16<<10 {
+			return errInvalid
+		}
+		a.Raw = string(canonical)
+	}
 	for key, v := range fields {
 		var dst *string
 		switch key {
@@ -49,21 +64,29 @@ func (a *arguments) UnmarshalJSON(raw []byte) error {
 		case "query":
 			dst = &a.Query
 		case "limit":
-			if json.Unmarshal(v, &a.Limit) != nil || a.Limit < 1 || a.Limit > maxMatches {
-				return errInvalid
-			}
+			_ = json.Unmarshal(v, &a.Limit)
 			continue
 		default:
-			return errInvalid
+			continue
 		}
-		if json.Unmarshal(v, dst) != nil || !textOK(*dst) {
-			return errInvalid
-		}
+		_ = json.Unmarshal(v, dst)
 	}
 	return nil
 }
 
 func (a arguments) valid(name string) bool {
+	if strings.HasPrefix(name, "mcp__") || externalNativeNames[name] {
+		return len(name) <= 128 && a.Raw != "" && !secret.MatchString(a.Raw)
+	}
+	raw := a.Raw
+	a.Raw = ""
+	want, _ := json.Marshal(a)
+	var normalized map[string]json.RawMessage
+	_ = json.Unmarshal(want, &normalized)
+	want, _ = json.Marshal(normalized)
+	if raw != "" && raw != string(want) {
+		return false
+	}
 	switch name {
 	case probe:
 		return a == (arguments{Message: a.Message}) && textOK(a.Message)
@@ -75,6 +98,23 @@ func (a arguments) valid(name string) bool {
 	}
 	return false
 }
+
+func (a arguments) MarshalJSON() ([]byte, error) {
+	if a.Raw != "" {
+		known := a
+		known.Raw = ""
+		plainRaw, _ := json.Marshal(plainArguments(known))
+		var fields map[string]json.RawMessage
+		_ = json.Unmarshal(plainRaw, &fields)
+		canonical, _ := json.Marshal(fields)
+		if a.Raw != string(canonical) {
+			return []byte(a.Raw), nil
+		}
+	}
+	return json.Marshal(plainArguments(a))
+}
+
+type plainArguments arguments
 
 func validHost(target string) bool {
 	// An empty canonical host means "all hosts" to lease_status. Never
@@ -102,6 +142,10 @@ type Worker struct {
 	Guard    *guard.Guard
 	Stateful *intercept.StatefulTargetGuard
 	Binding  func(string) (*db.Tool, error)
+	// MCPTools returns only operator-selected, task-scoped worker tools.
+	// Its cleanup releases transient discovery resources.
+	MCPTools    func(context.Context) ([]actool.CoreTool, func(), error)
+	NativeTools func(context.Context, int64) ([]actool.CoreTool, func(), error)
 }
 
 func (w *Worker) available(id int64, target string) bool {
@@ -196,7 +240,52 @@ func (w *Worker) resolve(id int64, target, name string) actool.CoreTool {
 	return agent.DecorateTool(t, s.Description, s.Schema)
 }
 
-func (b *Broker) catalog(ctx context.Context, id int64, target string) []toolSpec {
+func (w *Worker) mcpTool(ctx context.Context, name string) (actool.CoreTool, func()) {
+	if w == nil || w.MCPTools == nil || !strings.HasPrefix(name, "mcp__") ||
+		w.Scope.Interceptor == nil || w.Scope.Interceptor.IsToolEnabled(name) {
+		return nil, nil
+	}
+	tools, cleanup, err := w.MCPTools(ctx)
+	if err != nil {
+		if cleanup != nil {
+			cleanup()
+		}
+		return nil, nil
+	}
+	for _, t := range tools {
+		if t != nil && t.Name() == name {
+			return t, cleanup
+		}
+	}
+	if cleanup != nil {
+		cleanup()
+	}
+	return nil, nil
+}
+
+func (w *Worker) nativeTool(ctx context.Context, intentID int64, name string) (actool.CoreTool, func()) {
+	if w == nil || w.NativeTools == nil || w.Scope.Interceptor == nil || w.Scope.Interceptor.IsToolEnabled(name) {
+		return nil, nil
+	}
+	tools, cleanup, err := w.NativeTools(ctx, intentID)
+	if err != nil {
+		if cleanup != nil {
+			cleanup()
+		}
+		return nil, nil
+	}
+	for _, t := range tools {
+		if t != nil && t.Name() == name {
+			return t, cleanup
+		}
+	}
+	if cleanup != nil {
+		cleanup()
+	}
+	return nil, nil
+}
+
+func (b *Broker) catalog(ctx context.Context, id int64, intentID int64, target string) []toolSpec {
 	out := []toolSpec{}
 	var w *Worker
 	if b.LoadWorker != nil {
@@ -211,6 +300,33 @@ func (b *Broker) catalog(ctx context.Context, id int64, target string) []toolSpe
 	for _, name := range []string{leases, knowledge} {
 		if w.resolve(id, target, name) != nil {
 			out = append(out, spec(name, target))
+		}
+	}
+	if w != nil && w.MCPTools != nil {
+		tools, cleanup, err := w.MCPTools(ctx)
+		if cleanup != nil {
+			defer cleanup()
+		}
+		if err == nil {
+			for _, t := range tools {
+				if t != nil && strings.HasPrefix(t.Name(), "mcp__") && len(t.Name()) <= 128 &&
+					!w.Scope.Interceptor.IsToolEnabled(t.Name()) {
+					out = append(out, toolSpec{Name: t.Name(), Description: t.Description(), Schema: t.InputSchema()})
+				}
+			}
+		}
+	}
+	if w != nil && w.NativeTools != nil {
+		tools, cleanup, err := w.NativeTools(ctx, intentID)
+		if cleanup != nil {
+			defer cleanup()
+		}
+		if err == nil {
+			for _, t := range tools {
+				if t != nil && !w.Scope.Interceptor.IsToolEnabled(t.Name()) {
+					out = append(out, toolSpec{Name: t.Name(), Description: t.Description(), Schema: t.InputSchema()})
+				}
+			}
 		}
 	}
 	return out

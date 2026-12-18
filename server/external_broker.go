@@ -4,8 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"net/http"
+	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
@@ -14,6 +17,7 @@ import (
 	"github.com/Autumn-27/artex/sandbox"
 	"github.com/Autumn-27/artex/server/internal/external"
 	"github.com/Autumn-27/artex/server/perm"
+	actool "github.com/Autumn-27/norma/tool"
 )
 
 func (s *Server) registerExternalRoutes(mux *apiMux) {
@@ -83,7 +87,102 @@ func (s *Server) externalWorker(ctx context.Context, taskID int64, target string
 	return &external.Worker{
 		Sandbox: info, Scope: t.targetScope(0), Guard: t.Guard,
 		Stateful: s.engine.statefulGuardForTask(), Binding: s.m.pg.GetTool,
+		MCPTools: func(callCtx context.Context) ([]actool.CoreTool, func(), error) {
+			return s.externalMCPTools(callCtx, info, t.targetScope(0))
+		},
+		NativeTools: func(callCtx context.Context, intentID int64) ([]actool.CoreTool, func(), error) {
+			return s.externalNativeTools(callCtx, taskID, intentID, target)
+		},
 	}
+}
+
+// Only explicitly worker-visible stdio servers run in the task sandbox.
+// A visible skill's MCP remains locked until the external contract gains a
+// durable skill-unlock operation. HTTP MCPs execute on the panel host and are
+// intentionally not eligible for this bridge.
+func (s *Server) externalMCPTools(ctx context.Context, info agent.SandboxRunInfo, scope intercept.TargetScope) ([]actool.CoreTool, func(), error) {
+	// A server binding alone cannot authorize an entire third-party catalog.
+	// This operator-owned allowlist names the reviewed tool entry points.
+	allow := externalMCPAllow(os.Getenv("ARTEX_EXTERNAL_MCP_TOOLS"))
+	if len(allow) == 0 {
+		return nil, func() {}, nil
+	}
+	pg := s.m.pg
+	a, err := pg.GetAgentByKey("worker")
+	if err != nil || a == nil {
+		return nil, nil, err
+	}
+	ids, err := pg.AgentVisible(a.ID, "mcp")
+	if err != nil {
+		return nil, nil, err
+	}
+	want := make(map[int64]bool, len(ids))
+	for _, id := range ids {
+		want[id] = true
+	}
+	gated := map[string]bool{}
+	if names, err := pg.AgentSkillNames(a.ID); err != nil {
+		return nil, nil, err
+	} else if len(names) > 0 {
+		reg, err := loadSkillsConfined(s.skillDir)
+		if err != nil {
+			return nil, nil, err
+		}
+		if reg == nil {
+			return nil, nil, nil
+		}
+		for _, sk := range reg.List() {
+			if sk.Dir == "" || !slices.Contains(names, filepath.Base(sk.Dir)) {
+				continue
+			}
+			for _, name := range sk.MCPs {
+				gated[name] = true
+			}
+		}
+	}
+	rows, err := pg.ListMCP()
+	if err != nil {
+		return nil, nil, err
+	}
+	ctx = agent.WithSandboxRunInfo(ctx, info)
+	ctx = intercept.WithTargetScope(ctx, scope)
+	var tools []actool.CoreTool
+	for _, m := range rows {
+		if !want[m.ID] || !m.Enabled || m.Transport != "stdio" || gated[m.Name] {
+			continue
+		}
+		cl, err := connectTaskMCP(ctx, m)
+		if err != nil {
+			return nil, nil, err
+		}
+		found, err := cl.Tools(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+		tools = append(tools, filterExternalMCPTools(found, allow)...)
+	}
+	return tools, func() {}, nil
+}
+
+func externalMCPAllow(value string) map[string]bool {
+	allow := map[string]bool{}
+	for _, name := range strings.Split(value, ",") {
+		name = strings.TrimSpace(name)
+		if strings.HasPrefix(name, "mcp__") {
+			allow[name] = true
+		}
+	}
+	return allow
+}
+
+func filterExternalMCPTools(found []actool.CoreTool, allow map[string]bool) []actool.CoreTool {
+	out := make([]actool.CoreTool, 0, len(found))
+	for _, tool := range found {
+		if tool != nil && allow[tool.Name()] {
+			out = append(out, tool)
+		}
+	}
+	return out
 }
 
 func (s *Server) externalEchoGate(ctx context.Context, taskID int64, target, name string, input []byte) (func([]byte), bool) {

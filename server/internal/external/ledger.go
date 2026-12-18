@@ -86,6 +86,7 @@ type receipt struct {
 
 type call struct {
 	proposal
+	SchemaHash    string    `json:"schema_hash,omitempty"`
 	ID            int64     `json:"call_id"`
 	ControllerID  int64     `json:"controller_id"`
 	Epoch         int64     `json:"lease_epoch,omitempty"`

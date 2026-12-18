@@ -138,19 +138,26 @@ func decode(r *http.Request, dst any) error {
 
 func uniqueObject(d *json.Decoder, depth int) bool {
 	tok, err := d.Token()
-	if err != nil || tok != json.Delim('{') || depth > 1 {
+	if err != nil || tok != json.Delim('{') || depth > 12 {
 		return false
 	}
 	seen := map[string]bool{}
 	for d.More() {
 		k, err := d.Token()
 		name, ok := k.(string)
-		if err != nil || !ok || name != strings.ToLower(name) || seen[name] {
+		folded := strings.ToLower(name)
+		if err != nil || !ok || (depth == 0 && name != folded) || seen[folded] {
 			return false
 		}
-		seen[name] = true
-		if name == "arguments" {
+		seen[folded] = true
+		if depth == 0 && name == "arguments" {
 			if !uniqueObject(d, depth+1) {
+				return false
+			}
+			continue
+		}
+		if depth > 0 {
+			if !uniqueValue(d, depth+1) {
 				return false
 			}
 			continue
@@ -162,6 +169,46 @@ func uniqueObject(d *json.Decoder, depth int) bool {
 	}
 	tok, err = d.Token()
 	return err == nil && tok == json.Delim('}')
+}
+
+func uniqueValue(d *json.Decoder, depth int) bool {
+	if depth > 12 {
+		return false
+	}
+	tok, err := d.Token()
+	if err != nil {
+		return false
+	}
+	switch tok {
+	case json.Delim('{'):
+		seen := map[string]bool{}
+		for d.More() {
+			k, err := d.Token()
+			name, ok := k.(string)
+			if err != nil || !ok || seen[strings.ToLower(name)] {
+				return false
+			}
+			seen[strings.ToLower(name)] = true
+			if !uniqueValue(d, depth+1) {
+				return false
+			}
+		}
+		end, err := d.Token()
+		return err == nil && end == json.Delim('}')
+	case json.Delim('['):
+		for d.More() {
+			if !uniqueValue(d, depth+1) {
+				return false
+			}
+		}
+		end, err := d.Token()
+		return err == nil && end == json.Delim(']')
+	case nil:
+		return true
+	default:
+		_, nested := tok.(json.Delim)
+		return !nested
+	}
 }
 
 type object = map[string]any
@@ -246,7 +293,7 @@ func (b *Broker) serve(w http.ResponseWriter, r *http.Request, actor, op string)
 	if check, ok := out.(catalogCheck); ok {
 		// Resolve only after authenticating the session. A replay has
 		// already returned its durable receipt and skips live discovery.
-		tools := b.catalog(r.Context(), id, check.target)
+		tools := b.catalog(r.Context(), id, check.IntentID, check.target)
 		err = update(func(t task, l *ledger) error {
 			// An identical submission may have won while discovery was
 			// outside the transaction. Its receipt survives a catalog change.
@@ -264,11 +311,19 @@ func (b *Broker) serve(w http.ResponseWriter, r *http.Request, actor, op string)
 				out = object{"tools": tools}
 				return nil
 			}
-			if !slices.ContainsFunc(tools, func(s toolSpec) bool { return s.Name == check.Tool }) {
+			idx := slices.IndexFunc(tools, func(s toolSpec) bool { return s.Name == check.Tool })
+			if idx < 0 {
 				return errForbidden
 			}
 			var err error
 			out, err = l.submit(t, check.proposal, check.target)
+			if err == nil {
+				encoded, encodeErr := json.Marshal(tools[idx].Schema)
+				if encodeErr != nil {
+					return errInvalid
+				}
+				out.(*call).SchemaHash = digest(string(encoded))
+			}
 			return err
 		})
 		if err != nil {

@@ -16,7 +16,83 @@ import (
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/sandbox"
 	"github.com/Autumn-27/norma/hook"
+	"github.com/Autumn-27/norma/permission"
+	actool "github.com/Autumn-27/norma/tool"
 )
+
+func TestExternalMCPRequiresApprovalAndRechecksBinding(t *testing.T) {
+	f, w, _ := setupWorker(t)
+	var calls atomic.Int32
+	var visible atomic.Bool
+	var drift atomic.Bool
+	visible.Store(true)
+	w.MCPTools = func(context.Context) ([]actool.CoreTool, func(), error) {
+		if !visible.Load() {
+			return nil, nil, nil
+		}
+		schema := map[string]any{"type": "object", "properties": map[string]any{"nested": map[string]any{"type": "object"}}, "required": []string{"nested"}}
+		if drift.Load() {
+			schema["description"] = "changed"
+		}
+		return []actool.CoreTool{actool.Build(actool.Spec{
+			Name: "mcp__fixture__inspect", Description: "sandbox fixture",
+			Schema: schema,
+			Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
+				return permission.AskUser("inspect?")
+			},
+			Run: func(_ context.Context, input json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+				calls.Add(1)
+				return actool.Text(string(input)), nil
+			},
+		})}, func() {}, nil
+	}
+	name := "mcp__fixture__inspect"
+	args := `{"nested":{"target":"lab.invalid","ports":[80,443]}}`
+	if tools := f.tools(); len(tools) != 4 || tools[3].Name != name {
+		t.Fatalf("catalog: %+v", tools)
+	}
+	payload := f.proposal(name, args)
+	id := field[int64](t, f.post(202, f.work+"/calls", payload), "call_id")
+	if calls.Load() != 0 {
+		t.Fatal("executed before approval")
+	}
+	visible.Store(false)
+	f.req(202, "operator", "POST", decision(id), approve)
+	f.wait(denied)
+	if calls.Load() != 0 {
+		t.Fatal("executed after binding removal")
+	}
+	visible.Store(true)
+	payload = strings.Replace(payload, `"request_key":"key"`, `"request_key":"second"`, 1)
+	id = field[int64](t, f.post(202, f.work+"/calls", payload), "call_id")
+	f.req(202, "operator", "POST", decision(id), approve)
+	result := ""
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); {
+		result = f.req(200, f.token, "GET", api+f.work+"/calls/status?"+f.query+fmt.Sprintf("&intent_id=%d&call_id=%d", f.intent, id), "")
+		if field[string](t, result, "status") == succeeded {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if calls.Load() != 1 || !strings.Contains(result, `lab.invalid`) ||
+		field[int64](t, f.post(202, f.work+"/calls", payload), "call_id") != id || calls.Load() != 1 {
+		t.Fatalf("unexpected MCP execution or replay: %s, calls=%d", result, calls.Load())
+	}
+	payload = strings.Replace(payload, `"request_key":"second"`, `"request_key":"third"`, 1)
+	id = field[int64](t, f.post(202, f.work+"/calls", payload), "call_id")
+	drift.Store(true)
+	f.req(202, "operator", "POST", decision(id), approve)
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); {
+		result = f.req(200, f.token, "GET", api+f.work+"/calls/status?"+f.query+fmt.Sprintf("&intent_id=%d&call_id=%d", f.intent, id), "")
+		if field[string](t, result, "status") == denied {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if calls.Load() != 1 || field[string](t, result, "status") != denied {
+		t.Fatal("schema drift dispatched MCP")
+	}
+}
 
 type offlineRunner struct{ t *testing.T }
 
