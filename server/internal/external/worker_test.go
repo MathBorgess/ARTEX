@@ -176,26 +176,33 @@ func TestExternalNativeZeroArgumentAdmission(t *testing.T) {
 }
 
 func TestExternalNativePartialWriteQuarantinesReplay(t *testing.T) {
-	f, w, _ := setupWorker(t)
-	var calls atomic.Int32
-	w.NativeTools = func(context.Context, int64) ([]actool.CoreTool, func(), error) {
-		return []actool.CoreTool{actool.Build(actool.Spec{
-			Name: "record_fact", Description: "Synthetic partial write",
-			Schema: map[string]any{"type": "object", "properties": map[string]any{"facts": map[string]any{"type": "array"}}, "required": []string{"facts"}},
-			Run: func(_ context.Context, _ json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
-				calls.Add(1) // one fact was already committed by the handler
-				return actool.Errorf(`{"ids":[123,0],"errors":{"1":"invalid"}}`), nil
-			},
-		})}, nil, nil
-	}
-	payload := f.proposal("record_fact", `{"facts":[{"summary":"valid"},{"summary":"invalid"}]}`)
-	id := field[int64](t, f.post(202, f.work+"/calls", payload), "call_id")
-	f.req(202, "operator", "POST", decision(id), approve)
-	if raw := f.wait(unknown); calls.Load() != 1 || field[string](t, raw, "status") != unknown {
-		t.Fatalf("partially applied native write was not quarantined: calls=%d status=%s", calls.Load(), raw)
-	}
-	if replay := field[int64](t, f.post(202, f.work+"/calls", payload), "call_id"); replay != id || calls.Load() != 1 {
-		t.Fatalf("partial write replay dispatched: replay=%d original=%d calls=%d", replay, id, calls.Load())
+	for _, tc := range []struct{ name, field, arguments string }{
+		{"record_fact", "facts", `{"facts":[{"summary":"valid"},{"summary":"invalid"}]}`},
+		{"insert_assets", "assets", `{"assets":[{"type":"root_domain","domain":"lab.invalid"}]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, w, _ := setupWorker(t)
+			var calls atomic.Int32
+			w.NativeTools = func(context.Context, int64) ([]actool.CoreTool, func(), error) {
+				return []actool.CoreTool{actool.Build(actool.Spec{
+					Name: tc.name, Description: "Synthetic partial write",
+					Schema: map[string]any{"type": "object", "properties": map[string]any{tc.field: map[string]any{"type": "array"}}, "required": []string{tc.field}},
+					Run: func(_ context.Context, _ json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+						calls.Add(1) // the handler committed before returning an error
+						return actool.Errorf(`{"results":[{"id":123}],"errors":[{"index":1,"error":"invalid"}]}`), nil
+					},
+				})}, nil, nil
+			}
+			payload := f.proposal(tc.name, tc.arguments)
+			id := field[int64](t, f.post(202, f.work+"/calls", payload), "call_id")
+			f.req(202, "operator", "POST", decision(id), approve)
+			if raw := f.wait(unknown); calls.Load() != 1 || field[string](t, raw, "status") != unknown {
+				t.Fatalf("partially applied native write was not quarantined: calls=%d status=%s", calls.Load(), raw)
+			}
+			if replay := field[int64](t, f.post(202, f.work+"/calls", payload), "call_id"); replay != id || calls.Load() != 1 {
+				t.Fatalf("partial write replay dispatched: replay=%d original=%d calls=%d", replay, id, calls.Load())
+			}
+		})
 	}
 }
 

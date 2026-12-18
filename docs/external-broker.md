@@ -85,9 +85,17 @@ Seven unedited ARTEX worker reads are eligible when their built-in rows are
 enabled and bound to `worker`: `list_findings`, `list_assets`,
 `search_all_worker_traces`, `get_worker_trace`, `node_detail`, `task_brief`
 (empty `{}` arguments) and `get_intent_context`. The broker binds them to the
-task's exploration and the current external intent. Three worker writes are
-eligible under the same binding: `record_fact`, `report_finding` and
-`record_coverage` (only when coverage is enabled for the task). The live
+task's exploration and the current external intent. Four worker writes are
+eligible under the same binding: `record_fact`, `report_finding`,
+`record_coverage` (only when coverage is enabled for the task), and a narrowed
+`insert_assets`. The latter accepts only `root_domain` with `type` and
+`domain`, or `ip` with `type` and `ip`, for the exact canonical apex domain or
+IP named by the intent. It accepts at most eight items, validates the entire
+batch before writing, and exposes no `auth`, `params`, other credential fields,
+app, service, endpoint, subdomain or DNS record fields. For subdomain, CIDR or
+URL intents it is absent from the catalog. This external binding does not
+configure automatic DNS or HTTP enrichment. The stock handler still applies
+asset intercept rules, task association and mapped intent provenance. The live
 catalog gives the exact input schema and the broker revalidates it at start.
 Every call needs its own operator approval, including in-process reads and
 writes. `report_finding` requires the current intent's `graph_node_id` as
@@ -193,9 +201,11 @@ ledger in archives, implement task creation or task lifecycle control, or run
 a sandbox command. PostgreSQL tests for graph mapping and native writes use
 an isolated synthetic database.
 
-Other native worker tools remain unavailable in external mode. `insert_assets`
-can carry credential fields in broker argument and receipt storage; the
-credential tools can expose stored secrets there too. Scan and Android ingest
+Other native worker tools remain unavailable in external mode. The full
+`insert_assets` schema can carry credential fields in broker argument and
+receipt storage and can create other host assets as side effects; only the
+subset above is exposed. The credential tools can expose stored secrets there
+too. Scan and Android ingest
 tools accept filesystem paths and need a bounded artifact contract. Ghidra
 jobs and reads need task-bound sidecar and artifact isolation. `network_access`
 changes task-wide egress grants and `wait_for_lease` exceeds the broker's

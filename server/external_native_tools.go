@@ -14,6 +14,7 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/intercept"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -35,6 +36,7 @@ var externalNativeWriteNames = map[string]bool{
 	"record_fact":     true,
 	"report_finding":  true,
 	"record_coverage": true,
+	"insert_assets":   true,
 }
 
 // externalNativeTools builds task-bound worker tools without invoking the
@@ -84,6 +86,9 @@ WHERE b.task_id=$1 AND entry->>'intent_id'=$2
 	ts.SetTaskID(taskID)
 	ts.SetOwnerNode(graphNodeID)
 	ts.SetAssetStore(s.m.pg.Assets(), s.m.pg.Companies())
+	// Asset registration is a database operation here. The internal worker can
+	// attach asynchronous DNS/HTTP enrichment; external calls never do.
+	ts.SetEnrich(nil)
 	ts.SetCoverageEnabled(task.CoverageEnabled)
 	ts.SetWorkBase(s.m.dir)
 	recorder := s.evidenceStore()
@@ -96,7 +101,8 @@ WHERE b.task_id=$1 AND entry->>'intent_id'=$2
 	out := make([]actool.CoreTool, 0, len(externalNativeReadNames)+len(externalNativeWriteNames))
 	for _, tool := range ts.WorkerTools() {
 		if !externalNativeReadNames[tool.Name()] && !externalNativeWriteNames[tool.Name()] ||
-			tool.Name() == "record_coverage" && !task.CoverageEnabled {
+			tool.Name() == "record_coverage" && !task.CoverageEnabled ||
+			tool.Name() == "insert_assets" && externalInsertTargetKind(target) == "" {
 			continue
 		}
 		row, err := s.m.pg.GetTool(tool.Name())
@@ -142,6 +148,23 @@ type externalIntentTool struct {
 }
 
 func (t externalIntentTool) InputSchema() map[string]any {
+	if t.Name() == "insert_assets" {
+		return map[string]any{
+			"type": "object", "additionalProperties": false, "required": []string{"assets"},
+			"properties": map[string]any{"assets": map[string]any{
+				"type": "array", "minItems": 1, "maxItems": 8,
+				"description": "At most eight exact-target root_domain or ip assets. No credentials, DNS records, URL, service, endpoint or app fields.",
+				"items": map[string]any{
+					"type": "object", "additionalProperties": false, "required": []string{"type"},
+					"properties": map[string]any{
+						"type":   map[string]any{"type": "string", "enum": []string{"root_domain", "ip"}},
+						"domain": map[string]any{"type": "string", "description": "Required for root_domain; exact canonical intent target."},
+						"ip":     map[string]any{"type": "string", "description": "Required for ip; exact canonical intent target."},
+					},
+				},
+			}},
+		}
+	}
 	base := t.CoreTool.InputSchema()
 	if t.Name() != "report_finding" {
 		return base
@@ -170,6 +193,9 @@ func (t externalIntentTool) InputSchema() map[string]any {
 }
 
 func (t externalIntentTool) Description() string {
+	if t.Name() == "insert_assets" {
+		return "Register up to eight root_domain or ip assets for this external intent's exact apex domain or IP target. Only type plus domain or ip is accepted. The handler applies current asset intercept rules and records task/intent provenance; no enrichment is configured."
+	}
 	if t.Name() == "report_finding" {
 		return t.CoreTool.Description() + " For this external worker, intent_id must equal graph_node_id from its intent state."
 	}
@@ -194,6 +220,9 @@ func (t externalIntentTool) validateInput(input json.RawMessage) error {
 	var root map[string]json.RawMessage
 	if json.Unmarshal(input, &root) != nil || root == nil {
 		return errors.New("native write input must be an object")
+	}
+	if t.Name() == "insert_assets" {
+		return externalInsertAssetsInput(root, t.target)
 	}
 	if t.Name() == "record_coverage" {
 		var surface string
@@ -221,6 +250,48 @@ func (t externalIntentTool) validateInput(input json.RawMessage) error {
 	for _, asset := range assets {
 		if !externalAssetMatchesTarget(asset, t.target) {
 			return errors.New("asset_ids must belong to this intent's exact target")
+		}
+	}
+	return nil
+}
+
+func externalInsertTargetKind(target string) string {
+	parsed, ok := intercept.NormalizeTarget(target)
+	if !ok || parsed.Host != target || parsed.Port != 0 {
+		return ""
+	}
+	if parsed.Kind == intercept.TargetIP {
+		return "ip"
+	}
+	if parsed.Kind == intercept.TargetDomain {
+		root, apex := db.RootDomain(target)
+		if apex && root == target {
+			return "root_domain"
+		}
+	}
+	return ""
+}
+
+// Validate the entire batch before invoking the stock handler. Its per-item
+// error model may otherwise commit the first valid asset before rejecting a
+// later off-target item. It has no configured enrichment engine in this path.
+func externalInsertAssetsInput(root map[string]json.RawMessage, target string) error {
+	kind := externalInsertTargetKind(target)
+	if kind == "" || len(root) != 1 {
+		return errors.New("insert_assets requires an exact apex domain or IP intent target and only assets")
+	}
+	var items []map[string]json.RawMessage
+	if json.Unmarshal(root["assets"], &items) != nil || len(items) == 0 || len(items) > 8 {
+		return errors.New("insert_assets requires one to eight assets")
+	}
+	for _, item := range items {
+		if len(item) != 2 {
+			return errors.New("asset fields must contain only type and domain or ip")
+		}
+		var typ, value string
+		if json.Unmarshal(item["type"], &typ) != nil || typ != kind ||
+			json.Unmarshal(item[map[string]string{"root_domain": "domain", "ip": "ip"}[kind]], &value) != nil || value != target {
+			return errors.New("asset type and value must match the intent's exact target")
 		}
 	}
 	return nil

@@ -27,11 +27,11 @@ const (
 var externalNativeNames = map[string]bool{
 	"list_findings": true, "list_assets": true, "search_all_worker_traces": true,
 	"get_worker_trace": true, "node_detail": true, "task_brief": true, "get_intent_context": true,
-	"record_fact": true, "report_finding": true, "record_coverage": true,
+	"record_fact": true, "report_finding": true, "record_coverage": true, "insert_assets": true,
 }
 
 var externalNativeWrites = map[string]bool{
-	"record_fact": true, "report_finding": true, "record_coverage": true,
+	"record_fact": true, "report_finding": true, "record_coverage": true, "insert_assets": true,
 }
 
 // Comparable across JSONB round trips. None of the admitted fields may be
