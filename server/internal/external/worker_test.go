@@ -135,6 +135,70 @@ func TestExternalMCPCatalogBounded(t *testing.T) {
 	}
 }
 
+func TestExternalNativeZeroArgumentAdmission(t *testing.T) {
+	f, w, _ := setupWorker(t)
+	var calls atomic.Int32
+	w.NativeTools = func(context.Context, int64) ([]actool.CoreTool, func(), error) {
+		return []actool.CoreTool{actool.Build(actool.Spec{
+			Name: "task_brief", Description: "Read a task fixture",
+			Schema: map[string]any{"type": "object", "properties": map[string]any{}},
+			Run: func(_ context.Context, input json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+				calls.Add(1)
+				return actool.Text(string(input)), nil
+			},
+		})}, nil, nil
+	}
+	seen := false
+	for _, tool := range f.tools() {
+		if tool.Name == "task_brief" {
+			seen = true
+		}
+	}
+	if !seen {
+		t.Fatal("zero-argument native tool missing from catalog")
+	}
+	f.post(400, f.work+"/calls", f.proposal("echo", `{}`))
+	f.post(400, f.work+"/calls", f.proposal(knowledge, `{}`))
+	f.post(400, f.work+"/calls", f.proposal("task_brief", `null`))
+	f.post(400, f.work+"/calls", f.proposal("task_brief", `[]`))
+	if calls.Load() != 0 {
+		t.Fatal("invalid call executed")
+	}
+	id := field[int64](t, f.post(202, f.work+"/calls", f.proposal("task_brief", `{}`)), "call_id")
+	if calls.Load() != 0 || field[string](t, f.status(), "status") != pending {
+		t.Fatal("zero-argument call executed before approval")
+	}
+	f.req(202, "operator", "POST", decision(id), approve)
+	got := f.wait(succeeded)
+	if calls.Load() != 1 || !strings.Contains(got, `"arguments":{}`) {
+		t.Fatalf("zero-argument native result or ledger mismatch: calls=%d result=%s", calls.Load(), got)
+	}
+}
+
+func TestExternalNativePartialWriteQuarantinesReplay(t *testing.T) {
+	f, w, _ := setupWorker(t)
+	var calls atomic.Int32
+	w.NativeTools = func(context.Context, int64) ([]actool.CoreTool, func(), error) {
+		return []actool.CoreTool{actool.Build(actool.Spec{
+			Name: "record_fact", Description: "Synthetic partial write",
+			Schema: map[string]any{"type": "object", "properties": map[string]any{"facts": map[string]any{"type": "array"}}, "required": []string{"facts"}},
+			Run: func(_ context.Context, _ json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+				calls.Add(1) // one fact was already committed by the handler
+				return actool.Errorf(`{"ids":[123,0],"errors":{"1":"invalid"}}`), nil
+			},
+		})}, nil, nil
+	}
+	payload := f.proposal("record_fact", `{"facts":[{"summary":"valid"},{"summary":"invalid"}]}`)
+	id := field[int64](t, f.post(202, f.work+"/calls", payload), "call_id")
+	f.req(202, "operator", "POST", decision(id), approve)
+	if raw := f.wait(unknown); calls.Load() != 1 || field[string](t, raw, "status") != unknown {
+		t.Fatalf("partially applied native write was not quarantined: calls=%d status=%s", calls.Load(), raw)
+	}
+	if replay := field[int64](t, f.post(202, f.work+"/calls", payload), "call_id"); replay != id || calls.Load() != 1 {
+		t.Fatalf("partial write replay dispatched: replay=%d original=%d calls=%d", replay, id, calls.Load())
+	}
+}
+
 type offlineRunner struct{ t *testing.T }
 
 func (r *offlineRunner) Exec(context.Context, string, sandbox.ExecRequest) (sandbox.ExecResponse, error) {

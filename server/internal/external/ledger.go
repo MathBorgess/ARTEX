@@ -51,6 +51,7 @@ type identity struct {
 
 type intent struct {
 	ID           int64  `json:"intent_id"`
+	GraphNodeID  int64  `json:"graph_node_id,omitempty"`
 	ControllerID int64  `json:"controller_id"`
 	SourceID     int64  `json:"source_id,omitempty"`
 	Purpose      string `json:"purpose"`

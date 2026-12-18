@@ -182,14 +182,14 @@ var limitField = field{name: "limit", schema: map[string]any{"type": "integer", 
 	}}
 
 var workerArguments = field{name: "arguments", schema: map[string]any{
-	"type": "object", "minProperties": 1, "maxProperties": 32,
+	"type": "object", "maxProperties": 32,
 	"description": "Exact arguments from artex_external_worker_tools. The broker validates the selected tool's live schema.",
 }, decode: func(raw json.RawMessage) (any, bool) {
 	if len(raw) > 12<<10 || !utf8.Valid(raw) {
 		return nil, false
 	}
 	args, err := objectFields(raw)
-	return args, err == nil && len(args) >= 1 && len(args) <= 32
+	return args, err == nil && len(args) <= 32
 }}
 
 // Require unique, lowercase keys before selecting fields. In particular, a

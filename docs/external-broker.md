@@ -9,8 +9,9 @@ before 0043. The latter deliberately fails without the control_mode column.
 Use a provisioned external task with a required, healthy sandbox, target gate
 on, Turbo off and explicit task allow rules. Company-only grants are unsupported.
 Use a simple exact_domain fixture such as lab.invalid. The catalog includes
-two local worker reads and a synthetic echo. No command, target connection,
-skill, custom tool, inference provider or generic tool resolver is exposed.
+the broker's local reads, selected task-bound ARTEX worker tools, a synthetic
+echo and eligible task-scoped stdio MCP tools. Tool calls use the external
+harness's model; the broker does not invoke an internal inference provider.
 
 ## Operator
 
@@ -80,6 +81,24 @@ proposal. Any edit requires a new proposal and request key.
 | `knowledge_lookup` | `{"source":"cwe","query":"CWE-20","limit":1}` | Searches the embedded reference pack. Source must be `cwe`, `wstg` or `attack`. Query must be nonblank with no surrounding whitespace. Optional integer limit is 1–5, default 5. |
 | `echo` | `{"message":"fixture"}` | Returns non-sensitive fixture text in memory. |
 
+Seven unedited ARTEX worker reads are eligible when their built-in rows are
+enabled and bound to `worker`: `list_findings`, `list_assets`,
+`search_all_worker_traces`, `get_worker_trace`, `node_detail`, `task_brief`
+(empty `{}` arguments) and `get_intent_context`. The broker binds them to the
+task's exploration and the current external intent. Three worker writes are
+eligible under the same binding: `record_fact`, `report_finding` and
+`record_coverage` (only when coverage is enabled for the task). The live
+catalog gives the exact input schema and the broker revalidates it at start.
+Every call needs its own operator approval, including in-process reads and
+writes. `report_finding` requires the current intent's `graph_node_id` as
+`intent_id`; the external broker's ledger `intent_id` is a separate value.
+Native writes reject noncanonical field names, foreign intent IDs, asset IDs
+outside this task and intent target, and coverage surfaces outside the exact
+target. A relative coverage surface is a harness claim, not verified network
+coverage. A native write that reports an error after execution is marked
+`unknown` because a batch may have committed partially; reconcile its graph
+and activity before considering a new call.
+
 Discovery and admission require a live task, lease, worker and sandbox.
 Task-scoped stdio MCP tools are eligible only when their server is enabled and
 explicitly visible to the worker, their exact `mcp__server__tool` name is in
@@ -103,11 +122,11 @@ with an 8 KiB limit per entry. The response reports `truncated`,
 `omitted_count` and up to 16 `omitted_names` when eligible entries exceed
 those bounds. Omitted tools cannot be submitted; reduce the operator allowlist
 or use smaller schemas before relying on them.
-The two reads require unedited, enabled, non-deferred system built-ins bound
-to the worker role. The host excludes intercept bindings that could require a
-model judge. The server rechecks the binding at execution and locks the
-matching database row through the start commit. A required sandbox must be
-healthy and scoped even for these in-process reads.
+The native tools require unedited, enabled, non-deferred system built-ins
+bound to the worker role. The host excludes intercept bindings that could
+require a model judge. The server rechecks the binding at execution and locks
+the matching database row through the start commit. A required sandbox must
+be healthy and scoped even for these in-process calls.
 
 The broker gives Norma one approved tool-use block, one guarded tool and
 one turn. The synchronous callback returns the supplied block without a
@@ -163,10 +182,24 @@ after rotation. A worker already running under a valid grant can still record
 its receipt. There is no restart dispatch, automatic retry or reconciliation
 endpoint. Human reconciliation is required.
 
-The broker uses the task activity table for panel history. It does not publish
-SSE, create exploration nodes, export the ledger in archives, implement task
-creation or task lifecycle control, or run a sandbox command. Offline tests
-exercise both built-ins through HTTP and Norma using fake storage and a
-runner that rejects execution. TestBrokerPostgresReplay additionally
-requires a configured isolated test PostgreSQL database and migrations
-0042 and 0043.
+The broker uses the task activity table for panel history. Creating an
+external intent also creates a linked exploration intent node in the same
+PostgreSQL transaction. Its mapped graph ID gives native writes a durable
+owner and connects their facts, findings, coverage and activity to the visual
+graph. A child intent's `source_id` links from its prior mapped intent; a root
+intent links from the exploration origin. The worker open/close transitions
+update the graph node's state. The broker does not publish SSE, export its
+ledger in archives, implement task creation or task lifecycle control, or run
+a sandbox command. PostgreSQL tests for graph mapping and native writes use
+an isolated synthetic database.
+
+Other native worker tools remain unavailable in external mode. `insert_assets`
+can carry credential fields in broker argument and receipt storage; the
+credential tools can expose stored secrets there too. Scan and Android ingest
+tools accept filesystem paths and need a bounded artifact contract. Ghidra
+jobs and reads need task-bound sidecar and artifact isolation. `network_access`
+changes task-wide egress grants and `wait_for_lease` exceeds the broker's
+short synchronous call window. Platform Bash, file tools, WebFetch and custom
+HTTP/script tools need per-request sandbox gates and durable transport
+receipts. Agentic-recon composite tools can hide nested calls, so they must be
+split or instrumented before the harness can approve every tool invocation.

@@ -343,6 +343,7 @@ func TestExternalRejectInvalidFields(t *testing.T) {
 		{"call_submit", strings.Replace(submission, `"message":`, `"message":"extra","message":`, 1)},
 		{"call_submit", strings.Replace(submission, `"task_id":`, `"task_id":"1","task_id":`, 1)},
 		{"call_submit", strings.Replace(submission, `"arguments":{"message":"fixture"}`, `"arguments":[]`, 1)},
+		{"call_submit", strings.Replace(submission, `"arguments":{"message":"fixture"}`, `"arguments":null`, 1)},
 		{"call_submit", strings.Replace(submission, "fixture", strings.Repeat("x", 12<<10), 1)},
 		{"call_submit", strings.Replace(submission, `"7"`, `"0"`, 1)},
 		{"call_submit", strings.Replace(submission, `"2"`, `null`, 1)},
@@ -357,6 +358,7 @@ func TestExternalCuratedWorkerCalls(t *testing.T) {
 	}{
 		{"knowledge_lookup", `{"source":"cwe","query":"CWE-79","limit":3}`},
 		{"lease_status", `{"host":"lab.invalid"}`},
+		{"task_brief", `{}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var calls int

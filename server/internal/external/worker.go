@@ -183,6 +183,13 @@ func (b *Broker) runWorker(ctx context.Context, id int64, c call, input []byte, 
 		if uncertain.Load() {
 			return "", unknown
 		}
+		// A native write can commit some rows before returning IsError (for
+		// example, one successful fact in a partially rejected batch). With
+		// no complete receipt, quarantine its replay instead of calling it a
+		// safely failed operation.
+		if isNative && externalNativeWrites[c.Tool] {
+			return "", unknown
+		}
 		return "", failed
 	}
 	return result.Content[0].Text, succeeded

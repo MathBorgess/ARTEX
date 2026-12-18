@@ -504,6 +504,12 @@ func (l *ledger) handle(t task, r *http.Request, actor, op string) (any, error) 
 		if !t.Active || !l.Grant[a.Target] || !t.Scope[a.Target] {
 			return nil, errForbidden
 		}
+		if a.Source > 0 {
+			source := l.lookupIntent(a.Source)
+			if source == nil || source.ControllerID != l.ControllerID {
+				return nil, errForbidden
+			}
+		}
 		if len(l.Intents) >= maxItems {
 			return nil, errConflict
 		}

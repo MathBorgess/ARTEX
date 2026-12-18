@@ -8,8 +8,10 @@ import (
 	"encoding/json"
 	"errors"
 	"strconv"
+	"strings"
 	"time"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 )
 
@@ -104,6 +106,15 @@ func (p postgres) update(ctx context.Context, id int64, fn func(task, *ledger) e
 	if len(l.Events) == prev {
 		return tx.Commit()
 	} // reads and idempotent replays
+	// The graph handle and broker intent are committed together. A ledger ID
+	// is never passed to a worker tool as if it were an exploration node ID.
+	for _, ev := range l.Events[prev:] {
+		if ev.Kind == "intent_created" {
+			if err := createExternalIntentNode(ctx, tx, exp, &l, ev.IntentID); err != nil {
+				return err
+			}
+		}
+	}
 	// An external task has no internal engine to stamp its first run. Start
 	// its configured wall-clock budget when the harness first attaches, in
 	// the same transaction as the durable attach event.
@@ -121,6 +132,31 @@ func (p postgres) update(ctx context.Context, id int64, fn func(task, *ledger) e
 		}
 	}
 	for _, ev := range l.Events[prev:] {
+		var nodeID *int64
+		if i := l.lookupIntent(ev.IntentID); i != nil && i.GraphNodeID > 0 {
+			nodeID = &i.GraphNodeID
+		}
+		if nodeID != nil {
+			switch ev.Kind {
+			case "worker_opened":
+				if _, err := tx.ExecContext(ctx, `UPDATE exploration_nodes SET owner=$1,
+ state='running', content_version=content_version+1
+ WHERE id=$2 AND exploration_id=$3 AND kind='intent'`,
+					"external:"+strconv.FormatInt(ev.WorkerID, 10), *nodeID, exp); err != nil {
+					return err
+				}
+			case "intent_completed", "intent_cancelled", "worker_closed":
+				state := "stopped"
+				if ev.Kind == "intent_completed" {
+					state = "done"
+				}
+				if _, err := tx.ExecContext(ctx, `UPDATE exploration_nodes SET state=$1,
+ completed_at=clock_timestamp(), content_version=content_version+1
+ WHERE id=$2 AND exploration_id=$3 AND kind='intent'`, state, *nodeID, exp); err != nil {
+					return err
+				}
+			}
+		}
 		// A proposal may have waited on the task lock since checking its
 		// binding. Pin the exact built-in through the admission/start commit.
 		// Only metadata is read here. The handler and hooks run outside tx.
@@ -158,10 +194,15 @@ func (p postgres) update(ctx context.Context, id int64, fn func(task, *ledger) e
 			return err
 		}
 		_, err = tx.ExecContext(ctx, `INSERT INTO activity
- (exploration_id,worker,kind,tool,tool_use_id,summary,metadata,created_at)
- VALUES ($1,$2,'external',$3,$4,$5,$6::jsonb,$7)`, exp, "external:"+strconv.FormatInt(ev.WorkerID, 10), ev.Tool, strconv.FormatInt(ev.CallID, 10), ev.Kind, string(meta), ev.At)
+		 (exploration_id,node_id,worker,kind,tool,tool_use_id,summary,metadata,created_at)
+		 VALUES ($1,$2,$3,'external',$4,$5,$6,$7::jsonb,$8)`, exp, nodeID, "external:"+strconv.FormatInt(ev.WorkerID, 10), ev.Tool, strconv.FormatInt(ev.CallID, 10), ev.Kind, string(meta), ev.At)
 		if err != nil {
 			return err
+		}
+		if nodeID != nil {
+			if err := recordExternalToolActivity(ctx, tx, exp, *nodeID, &l, ev); err != nil {
+				return err
+			}
 		}
 	}
 	body, err := json.Marshal(l)
@@ -183,6 +224,74 @@ func (p postgres) update(ctx context.Context, id int64, fn func(task, *ledger) e
 		}
 	}
 	return tx.Commit()
+}
+
+func createExternalIntentNode(ctx context.Context, tx *sql.Tx, exp int64, l *ledger, intentID int64) error {
+	i := l.lookupIntent(intentID)
+	if i == nil || i.GraphNodeID != 0 {
+		return errForbidden
+	}
+	payload, err := json.Marshal(map[string]any{
+		"summary": i.Purpose, "target": i.Target, "external_intent_id": i.ID,
+		"external_source_id": i.SourceID,
+	})
+	if err != nil {
+		return err
+	}
+	if err := tx.QueryRowContext(ctx, `INSERT INTO exploration_nodes
+ (exploration_id,kind,payload,state,origin)
+ VALUES($1,'intent',$2::jsonb,'open','external') RETURNING id`, exp, string(payload)).Scan(&i.GraphNodeID); err != nil {
+		return err
+	}
+	var parent int64
+	if i.SourceID > 0 {
+		source := l.lookupIntent(i.SourceID)
+		if source == nil || source.ControllerID != i.ControllerID || source.GraphNodeID <= 0 {
+			return errForbidden
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT id FROM exploration_nodes
+ WHERE id=$1 AND exploration_id=$2 AND kind='intent' AND origin='external'`,
+			source.GraphNodeID, exp).Scan(&parent); err != nil {
+			return err
+		}
+	} else if err := tx.QueryRowContext(ctx, `SELECT id FROM exploration_nodes
+ WHERE exploration_id=$1 AND kind='fact' AND state='origin'
+ ORDER BY id LIMIT 1`, exp).Scan(&parent); err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO exploration_edges(exploration_id,src_id,rel,dst_id)
+ VALUES($1,$2,'spawns',$3)`, exp, parent, i.GraphNodeID)
+	return err
+}
+
+func recordExternalToolActivity(ctx context.Context, tx *sql.Tx, exp, nodeID int64, l *ledger, ev event) error {
+	c := l.lookupCall(ev.CallID)
+	if c == nil || c.IntentID != ev.IntentID {
+		return nil
+	}
+	var kind, detail string
+	switch ev.Kind {
+	case pending:
+		kind = "tool_use"
+		encoded, err := json.Marshal(c.Arguments)
+		if err != nil {
+			return err
+		}
+		detail = string(encoded)
+	case succeeded:
+		if c.Result == nil {
+			return errForbidden
+		}
+		kind, detail = "tool_result", c.Result.Message
+	default:
+		return nil
+	}
+	_, err := tx.ExecContext(ctx, `INSERT INTO activity
+ (exploration_id,node_id,worker,kind,tool,tool_use_id,summary,detail,created_at)
+ VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`, exp, nodeID,
+		"external:"+strconv.FormatInt(ev.WorkerID, 10), kind, ev.Tool,
+		strconv.FormatInt(ev.CallID, 10), ev.Kind, detail, ev.At)
+	return err
 }
 
 func lockPolicyForStart(ctx context.Context, tx *sql.Tx, taskID int64, target string) error {
@@ -234,7 +343,32 @@ SELECT kind, pattern FROM asset_intercept_rules WHERE enabled`, taskID)
 }
 
 func lockBinding(ctx context.Context, tx *sql.Tx, name string) error {
+	if strings.HasPrefix(name, "mcp__") {
+		// MCP tools have no row in the built-in tools table. Keep the
+		// selected stdio server and its worker visibility stable through
+		// the admission/start commit. Discovery is checked outside this
+		// transaction and repeated immediately before dispatch.
+		var serverID int64
+		err := tx.QueryRowContext(ctx, `SELECT m.id FROM mcp_servers m
+JOIN agent_visibility v ON v.resource_kind='mcp' AND v.resource_id=m.id AND v.enabled
+JOIN agents a ON a.id=v.agent_id AND a.key='worker'
+WHERE m.enabled AND m.transport='stdio' AND strpos(m.name, '__')=0
+  AND left($1, length('mcp__' || m.name || '__')) = 'mcp__' || m.name || '__'
+ORDER BY length(m.name) DESC LIMIT 1 FOR SHARE OF m,v`, name).Scan(&serverID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return errForbidden
+		}
+		return err
+	}
 	tool := builtinRead(0, nil, name)
+	if tool == nil && externalNativeNames[name] {
+		for _, candidate := range agent.NewToolSet(nil, "worker").WorkerTools() {
+			if candidate.Name() == name && candidate.IsReadOnly(json.RawMessage(`{}`)) == !externalNativeWrites[name] {
+				tool = candidate
+				break
+			}
+		}
+	}
 	if tool == nil {
 		return errForbidden
 	}
