@@ -293,7 +293,7 @@ func (b *Broker) serve(w http.ResponseWriter, r *http.Request, actor, op string)
 	if check, ok := out.(catalogCheck); ok {
 		// Resolve only after authenticating the session. A replay has
 		// already returned its durable receipt and skips live discovery.
-		tools := b.catalog(r.Context(), id, check.IntentID, check.target)
+		tools, omitted, omittedNames := b.catalog(r.Context(), id, check.IntentID, check.target)
 		err = update(func(t task, l *ledger) error {
 			// An identical submission may have won while discovery was
 			// outside the transaction. Its receipt survives a catalog change.
@@ -308,7 +308,10 @@ func (b *Broker) serve(w http.ResponseWriter, r *http.Request, actor, op string)
 				return errForbidden
 			}
 			if op == "tools" {
-				out = object{"tools": tools}
+				out = object{"tools": tools, "omitted_count": omitted, "truncated": omitted > 0}
+				if omitted > 0 {
+					out.(object)["omitted_names"] = omittedNames
+				}
 				return nil
 			}
 			idx := slices.IndexFunc(tools, func(s toolSpec) bool { return s.Name == check.Tool })

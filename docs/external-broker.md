@@ -98,6 +98,11 @@ This allowlist is global administrator configuration. Per-task and per-worker
 MCP selection and external skill unlock are not implemented yet.
 The 16 KiB request limit also excludes large inline file and binary inputs;
 an artifact-handle or upload contract is needed before enabling those tools.
+The live worker catalog admits up to 64 tools and 256 KiB of encoded entries,
+with an 8 KiB limit per entry. The response reports `truncated`,
+`omitted_count` and up to 16 `omitted_names` when eligible entries exceed
+those bounds. Omitted tools cannot be submitted; reduce the operator allowlist
+or use smaller schemas before relying on them.
 The two reads require unedited, enabled, non-deferred system built-ins bound
 to the worker role. The host excludes intercept bindings that could require a
 model judge. The server rechecks the binding at execution and locks the

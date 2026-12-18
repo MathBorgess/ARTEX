@@ -19,8 +19,9 @@ const (
 	knowledge       = "knowledge_lookup"
 	leases          = "lease_status"
 	maxMatches      = 5
-	maxCatalogTools = 32
-	maxCatalogBytes = 32 << 10
+	maxCatalogTools = 64
+	maxCatalogBytes = 256 << 10
+	maxOmittedNames = 16
 )
 
 var externalNativeNames = map[string]bool{
@@ -41,19 +42,19 @@ type arguments struct {
 
 func (a *arguments) UnmarshalJSON(raw []byte) error {
 	var fields map[string]json.RawMessage
-	if json.Unmarshal(raw, &fields) != nil || len(fields) == 0 {
+	// An explicitly empty object is valid for zero-argument native tools.
+	// A missing or null arguments value still has no object to authorize.
+	if json.Unmarshal(raw, &fields) != nil || fields == nil {
 		return errInvalid
 	}
 	*a = arguments{}
 	// Keep third-party input as canonical JSON for durable, comparable replay.
-	// Built-ins still use the closed fields below and reject Raw.
-	if len(fields) > 0 {
-		canonical, err := json.Marshal(fields)
-		if err != nil || len(canonical) > 16<<10 {
-			return errInvalid
-		}
-		a.Raw = string(canonical)
+	// Built-ins still use the closed fields below and compare Raw to them.
+	canonical, err := json.Marshal(fields)
+	if err != nil || len(canonical) > 16<<10 {
+		return errInvalid
 	}
+	a.Raw = string(canonical)
 	for key, v := range fields {
 		var dst *string
 		switch key {
@@ -287,30 +288,39 @@ func (w *Worker) nativeTool(ctx context.Context, intentID int64, name string) (a
 	return nil, nil
 }
 
-func (b *Broker) catalog(ctx context.Context, id int64, intentID int64, target string) []toolSpec {
+func (b *Broker) catalog(ctx context.Context, id int64, intentID int64, target string) ([]toolSpec, int, []string) {
 	out := []toolSpec{}
+	bytesUsed := 0
+	omitted := 0
+	omittedNames := []string{}
+	omit := func(name string) {
+		omitted++
+		if len(omittedNames) < maxOmittedNames {
+			omittedNames = append(omittedNames, name)
+		}
+	}
 	add := func(s toolSpec) {
 		if len(out) >= maxCatalogTools {
+			omit(s.Name)
 			return
 		}
 		encoded, err := json.Marshal(s)
 		if err != nil || len(encoded) > 8<<10 {
+			omit(s.Name)
 			return
 		}
-		size := len(encoded)
-		for _, present := range out {
-			raw, _ := json.Marshal(present)
-			size += len(raw)
-		}
-		if size <= maxCatalogBytes {
+		if bytesUsed+len(encoded) <= maxCatalogBytes {
 			out = append(out, s)
+			bytesUsed += len(encoded)
+		} else {
+			omit(s.Name)
 		}
 	}
 	var w *Worker
 	if b.LoadWorker != nil {
 		w = b.LoadWorker(ctx, id, target)
 		if !w.available(id, target) {
-			return out
+			return out, omitted, omittedNames
 		}
 	}
 	if b.gate != nil && (w == nil || !w.Scope.Interceptor.IsToolEnabled(probe)) {
@@ -348,5 +358,5 @@ func (b *Broker) catalog(ctx context.Context, id int64, intentID int64, target s
 			}
 		}
 	}
-	return out
+	return out, omitted, omittedNames
 }
