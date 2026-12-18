@@ -84,7 +84,12 @@ Discovery and admission require a live task, lease, worker and sandbox.
 Task-scoped stdio MCP tools are eligible only when their server is enabled and
 explicitly visible to the worker, their exact `mcp__server__tool` name is in
 the comma-separated operator setting `ARTEX_EXTERNAL_MCP_TOOLS`, and no visible
-skill gates that server. An empty setting exposes none. HTTP MCP servers run
+skill gates that server. The task sandbox must have exactly one approved egress
+root, equal to the intent target. The broker rechecks that condition before
+dispatch and on every runner request. Multi-root tasks have no generic MCP
+catalog until their MCP processes and proxy are isolated by intent. The proxy
+still treats a domain root as a suffix grant, including its subdomains.
+An empty setting exposes none. HTTP MCP servers run
 from the panel host and are not available through this bridge. Each MCP call
 still requires exact operator approval; a server binding alone does not approve
 its catalog. Composite tools that launch their own internal steps do not give

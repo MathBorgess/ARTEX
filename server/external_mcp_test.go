@@ -34,8 +34,14 @@ func TestExternalMCPToolSelection(t *testing.T) {
 }
 
 func TestExternalMCPRunnerReceivesOnlyIntentScope(t *testing.T) {
-	current := []string{"a.lab.invalid", "b.lab.invalid"}
-	info, ok := narrowExternalSandboxInfo(agent.SandboxRunInfo{
+	current := []string{"a.lab.invalid"}
+	if _, allowed := externalMCPIntentInfo(agent.SandboxRunInfo{
+		TaskID: "17", ScopeDomains: []string{"a.lab.invalid", "b.lab.invalid"},
+		RefreshScope: func(context.Context) ([]string, []string, error) { return current, nil, nil },
+	}, "a.lab.invalid"); allowed {
+		t.Fatal("multi-root task exposed generic MCP")
+	}
+	info, ok := externalMCPIntentInfo(agent.SandboxRunInfo{
 		TaskID: "17", ScopeDomains: current,
 		RefreshScope: func(context.Context) ([]string, []string, error) { return current, nil, nil },
 	}, "a.lab.invalid")
@@ -72,6 +78,10 @@ func TestExternalMCPRunnerReceivesOnlyIntentScope(t *testing.T) {
 		if !reflect.DeepEqual(req.ScopeDomains, []string{"a.lab.invalid"}) || len(req.ScopeCIDRs) != 0 {
 			t.Fatalf("runner received task-wide scope: %+v", req)
 		}
+	}
+	current = []string{"a.lab.invalid", "b.lab.invalid"}
+	if _, err := tools[0].Call(ctx, input, nil); err == nil || len(r.requests) != 2 {
+		t.Fatalf("new task root reached runner: error=%v requests=%+v", err, r.requests)
 	}
 	current = []string{"b.lab.invalid"}
 	if _, err := tools[0].Call(ctx, input, nil); err == nil || len(r.requests) != 2 {

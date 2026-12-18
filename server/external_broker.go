@@ -91,10 +91,7 @@ func (s *Server) externalWorker(ctx context.Context, taskID int64, target string
 		fresh, err := taskSandboxRunInfoChecked(s.m.pg, s.m.dir, id)
 		return fresh.DenyRules, err
 	}
-	info, ok = narrowExternalSandboxInfo(info, target)
-	if !ok {
-		return nil
-	}
+	mcpInfo, mcpEligible := externalMCPIntentInfo(info, target)
 	block, _, err := s.m.pg.Assets().TaskInterceptRulesSplit(taskID)
 	if err != nil {
 		return nil
@@ -106,39 +103,38 @@ func (s *Server) externalWorker(ctx context.Context, taskID int64, target string
 	if _, _, hit := db.MatchAssetInterceptRules(append(global, block...), []string{target}, []string{target}, nil); hit {
 		return nil
 	}
-	return &external.Worker{
+	worker := &external.Worker{
 		Sandbox: info, Scope: t.targetScope(0), Guard: t.Guard,
 		Stateful: s.engine.statefulGuardForTask(), Binding: s.m.pg.GetTool,
-		MCPTools: func(callCtx context.Context) ([]actool.CoreTool, func(), error) {
-			return s.externalMCPTools(callCtx, info, t.targetScope(0))
-		},
 		NativeTools: func(callCtx context.Context, intentID int64) ([]actool.CoreTool, func(), error) {
 			return s.externalNativeTools(callCtx, taskID, intentID, target)
 		},
 	}
+	if mcpEligible {
+		worker.Sandbox = mcpInfo
+		worker.MCPTools = func(callCtx context.Context) ([]actool.CoreTool, func(), error) {
+			return s.externalMCPTools(callCtx, mcpInfo, t.targetScope(0))
+		}
+	}
+	return worker
 }
 
-func narrowExternalSandboxInfo(info agent.SandboxRunInfo, target string) (agent.SandboxRunInfo, bool) {
-	narrow := func(domains, cidrs []string) ([]string, []string, bool) {
-		if slices.Contains(domains, target) {
-			return []string{target}, nil, true
-		}
-		if slices.Contains(cidrs, target) {
-			return nil, []string{target}, true
-		}
-		return nil, nil, false
+func externalMCPIntentInfo(info agent.SandboxRunInfo, target string) (agent.SandboxRunInfo, bool) {
+	// The runner has one mutable proxy and persistent MCP processes per task.
+	// Until those resources are isolated by intent, switching the proxy among
+	// several approved roots would let one intent use another intent's grant.
+	root := func(domains, cidrs []string) bool {
+		return len(domains)+len(cidrs) == 1 && (slices.Contains(domains, target) || slices.Contains(cidrs, target))
 	}
-	domains, cidrs, ok := narrow(info.ScopeDomains, info.ScopeCIDRs)
-	if !ok {
+	if !root(info.ScopeDomains, info.ScopeCIDRs) || info.RefreshScope == nil && info.ResolveScope == nil {
 		return agent.SandboxRunInfo{}, false
 	}
 	refresh, resolve := info.RefreshScope, info.ResolveScope
-	info.ScopeDomains, info.ScopeCIDRs = domains, cidrs
 	info.RefreshScope = func(ctx context.Context) ([]string, []string, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, err
 		}
-		currentDomains, currentCIDRs := domains, cidrs
+		currentDomains, currentCIDRs := info.ScopeDomains, info.ScopeCIDRs
 		if refresh != nil {
 			var err error
 			currentDomains, currentCIDRs, err = refresh(ctx)
@@ -148,11 +144,10 @@ func narrowExternalSandboxInfo(info agent.SandboxRunInfo, target string) (agent.
 		} else if resolve != nil {
 			currentDomains, currentCIDRs = resolve()
 		}
-		narrowDomains, narrowCIDRs, stillAllowed := narrow(currentDomains, currentCIDRs)
-		if !stillAllowed {
-			return nil, nil, errors.New("external intent target is no longer in task scope")
+		if !root(currentDomains, currentCIDRs) {
+			return nil, nil, errors.New("external MCP requires a single unchanged task scope root")
 		}
-		return narrowDomains, narrowCIDRs, nil
+		return currentDomains, currentCIDRs, nil
 	}
 	info.ResolveScope = nil
 	return info, true
