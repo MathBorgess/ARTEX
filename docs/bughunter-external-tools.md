@@ -63,13 +63,22 @@ is `scope-` followed by the first 24 hexadecimal characters of the SHA-256
 of the canonical target string; the tool still receives the original target.
 
 No file from the personal `agentic-recon` checkout or its live scope is read.
-The adapter bounds reads to 1 MiB, output to 14 KiB, and confines file access
-with Go's `os.Root`. The finding reader refuses paths outside the target's
+The adapter bounds reads to 1 MiB and output to 14 KiB. It uses Go's `os.Root`
+for task directory setup and pinned directory handles for artifact access.
+The finding reader refuses paths outside the target's
 finding directory. Stored content is untrusted and common credential patterns
 are redacted; the external broker may reject a result when it still detects
 sensitive text. The adapter's local artifact store is separate from ARTEX's
 exploration database. To put a finding or fact in the ARTEX graph, use the
 broker's native graph tools when available.
+
+Missing validation evidence and report drafts return `insufficient_data`; a
+missing file is not treated as a completed validation or generated report.
+Artifact paths are opened one component at a time without following symlinks,
+and multiply linked files are rejected, including the lead ledger and its lock.
+A normal concurrent lead update uses a
+task-local file lock and atomic rename. If the write commits but its final
+receipt fails, the broker reports an uncertain outcome for reconciliation.
 
 ## Configure
 

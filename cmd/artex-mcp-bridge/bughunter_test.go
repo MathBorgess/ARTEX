@@ -10,9 +10,11 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/Autumn-27/artex/sandbox"
+	"golang.org/x/sys/unix"
 )
 
 func bhTestCall(t *testing.T, a bugHunterAdapter, short, input, scope string) map[string]any {
@@ -49,14 +51,27 @@ func TestBugHunterCatalogHas25TaskScopedContracts(t *testing.T) {
 		t.Fatalf("descriptors=%d", len(descriptors))
 	}
 	seen := map[string]bool{}
+	bytesUsed := 0
 	for _, d := range descriptors {
 		if seen[d.Name] || !strings.HasPrefix(d.Name, "mcp__artex-bughunter__") || d.Schema["additionalProperties"] != false {
 			t.Fatalf("invalid descriptor: %+v", d)
 		}
+		encoded, err := json.Marshal(struct {
+			Name        string         `json:"name"`
+			Description string         `json:"description"`
+			Schema      map[string]any `json:"inputSchema"`
+		}{d.Name, d.Description, d.Schema})
+		if err != nil || len(d.Name) > 128 || len(encoded) > 8<<10 {
+			t.Fatalf("descriptor would be omitted by the broker catalog: %s: bytes=%d error=%v", d.Name, len(encoded), err)
+		}
+		bytesUsed += len(encoded)
 		seen[d.Name] = true
 		if bugHunterPlanNames[strings.TrimPrefix(d.Name, "mcp__artex-bughunter__")] && !strings.Contains(d.Description, "plan_only=true") {
 			t.Fatalf("composite does not announce plan-only behavior: %+v", d)
 		}
+	}
+	if bytesUsed > 256<<10 {
+		t.Fatalf("BugHunter descriptors exceed broker catalog byte limit: %d", bytesUsed)
 	}
 	for _, short := range bugHunterNames {
 		if !seen[a.toolName(short)] {
@@ -145,6 +160,11 @@ func TestBugHunterScopeTaskFilesAndFindingTraversal(t *testing.T) {
 	if err == nil && strings.Contains(result.Flatten(), "Evidence for lab.invalid") {
 		t.Fatal("symlink disclosed another target's finding")
 	}
+	result, err = a.call(t.Context(), sandbox.MCPRequest{Name: a.toolName("bughunter_list_findings"),
+		Input: json.RawMessage(`{"target":"alias.invalid"}`), ScopeDomains: []string{"alias.invalid"}})
+	if err == nil && strings.Contains(result.Flatten(), "one.md") {
+		t.Fatal("symlink disclosed another target's finding list")
+	}
 }
 
 func TestBugHunterLeadUpdateAndCachedProgram(t *testing.T) {
@@ -207,6 +227,151 @@ func TestBugHunterStoredEvidenceMemoryAndCIDR(t *testing.T) {
 		Input: json.RawMessage(`{"target":"10.0.0.0/24"}`), ScopeCIDRs: []string{target}})
 	if err != nil || result.IsError || !strings.Contains(result.Flatten(), "10.0.0.1") {
 		t.Fatalf("CIDR task artifacts failed: result=%+v error=%v", result, err)
+	}
+	if !strings.Contains(result.Flatten(), "recon/"+bhTargetKey(target)+"/subdomains/all.txt") {
+		t.Fatalf("CIDR artifact path did not name the actual task file: %s", result.Flatten())
+	}
+}
+
+func TestBugHunterMissingArtifactsDoNotClaimValidationOrReport(t *testing.T) {
+	a := bugHunterAdapter{workspace: t.TempDir()}
+	for _, name := range []string{"bughunter_validate", "bughunter_get_validation", "bughunter_get_evidence", "bughunter_generate_report", "bughunter_get_report"} {
+		out := bhTestCall(t, a, name, `{"target":"lab.invalid"}`, "lab.invalid")
+		if out["status"] != "insufficient_data" || out["content_sha256"] != nil {
+			t.Fatalf("%s falsely claimed an artifact: %+v", name, out)
+		}
+	}
+	bhWrite(t, a.workspace, "findings/lab.invalid/validation.json", "null")
+	out := bhTestCall(t, a, "bughunter_get_validation", `{"target":"lab.invalid"}`, "lab.invalid")
+	if out["status"] != "insufficient_data" || out["content_sha256"] != nil {
+		t.Fatalf("null validation was treated as evidence: %+v", out)
+	}
+}
+
+func TestBugHunterArtifactFIFOIsRejectedWithoutBlocking(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "bughunter/recon/lab.invalid/subdomains")
+	if err := os.MkdirAll(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Mkfifo(filepath.Join(path, "all.txt"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	a := bugHunterAdapter{workspace: root}
+	result, err := a.call(t.Context(), sandbox.MCPRequest{Name: a.toolName("bughunter_subdomains"),
+		Input: json.RawMessage(`{"target":"lab.invalid"}`), ScopeDomains: []string{"lab.invalid"}})
+	if err == nil && !result.IsError {
+		t.Fatalf("FIFO was read as an artifact: %s", result.Flatten())
+	}
+}
+
+func TestBugHunterHardLinkedArtifactCannotAliasAnotherTarget(t *testing.T) {
+	root := t.TempDir()
+	bhWrite(t, root, "findings/other.invalid/private.md", "other target evidence")
+	if err := os.MkdirAll(filepath.Join(root, "bughunter/findings/lab.invalid"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(filepath.Join(root, "bughunter/findings/other.invalid/private.md"),
+		filepath.Join(root, "bughunter/findings/lab.invalid/alias.md")); err != nil {
+		t.Fatal(err)
+	}
+	a := bugHunterAdapter{workspace: root}
+	result, err := a.call(t.Context(), sandbox.MCPRequest{Name: a.toolName("bughunter_get_finding"),
+		Input: json.RawMessage(`{"target":"lab.invalid","path":"alias.md"}`), ScopeDomains: []string{"lab.invalid"}})
+	if err == nil && strings.Contains(result.Flatten(), "other target evidence") {
+		t.Fatalf("hard link disclosed another target's finding: %s", result.Flatten())
+	}
+	out := bhTestCall(t, a, "bughunter_list_findings", `{"target":"lab.invalid"}`, "lab.invalid")
+	if strings.Contains(fmt.Sprint(out), "alias.md") {
+		t.Fatalf("hard-linked finding was listed: %+v", out)
+	}
+}
+
+func TestBugHunterLeadArtifactRefusesForeignRowsAndSymlinkedDirectory(t *testing.T) {
+	root := t.TempDir()
+	a := bugHunterAdapter{workspace: root}
+	foreign := `{"id":"lead-1","status":"new","target":"other.invalid"}` + "\n"
+	bhWrite(t, root, "memory/leads/lab.invalid.jsonl", foreign)
+	request := sandbox.MCPRequest{Name: a.toolName("bughunter_leads"),
+		Input: json.RawMessage(`{"target":"lab.invalid"}`), ScopeDomains: []string{"lab.invalid"}}
+	result, err := a.call(t.Context(), request)
+	if err == nil && !result.IsError {
+		t.Fatalf("foreign lead was exposed: %s", result.Flatten())
+	}
+	request.Name = a.toolName("bughunter_update_lead")
+	request.Input = json.RawMessage(`{"target":"lab.invalid","lead_id":"lead-1","status":"reported"}`)
+	result, err = a.call(t.Context(), request)
+	if err == nil && !result.IsError {
+		t.Fatalf("foreign lead was updated: %s", result.Flatten())
+	}
+	stored, err := os.ReadFile(filepath.Join(root, "bughunter/memory/leads/lab.invalid.jsonl"))
+	if err != nil || string(stored) != foreign {
+		t.Fatalf("foreign lead file changed: %q %v", stored, err)
+	}
+
+	second := t.TempDir()
+	bhWrite(t, second, "findings/other.invalid/lab.invalid.jsonl", `{"id":"lead-1","status":"new","target":"lab.invalid"}`+"\n")
+	if err := os.MkdirAll(filepath.Join(second, "bughunter/memory"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../findings/other.invalid", filepath.Join(second, "bughunter/memory/leads")); err != nil {
+		t.Fatal(err)
+	}
+	a.workspace = second
+	result, err = a.call(t.Context(), request)
+	if err == nil && !result.IsError {
+		t.Fatalf("symlinked lead directory was used: %s", result.Flatten())
+	}
+	stored, err = os.ReadFile(filepath.Join(second, "bughunter/findings/other.invalid/lab.invalid.jsonl"))
+	if err != nil || !strings.Contains(string(stored), `"status":"new"`) {
+		t.Fatalf("symlink target file changed: %q %v", stored, err)
+	}
+}
+
+func TestBugHunterConcurrentLeadUpdatesRetainBothWrites(t *testing.T) {
+	root := t.TempDir()
+	bhWrite(t, root, "memory/leads/lab.invalid.jsonl",
+		`{"id":"lead-a","status":"new","target":"lab.invalid"}`+"\n"+
+			`{"id":"lead-b","status":"new","target":"lab.invalid"}`+"\n")
+	a := bugHunterAdapter{workspace: root}
+	var wg sync.WaitGroup
+	errors := make(chan error, 2)
+	for _, id := range []string{"lead-a", "lead-b"} {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			input, _ := json.Marshal(map[string]string{"target": "lab.invalid", "lead_id": id, "status": "investigating"})
+			result, err := a.call(t.Context(), sandbox.MCPRequest{Name: a.toolName("bughunter_update_lead"),
+				Input: input, ScopeDomains: []string{"lab.invalid"}})
+			if err != nil || result.IsError {
+				errors <- fmt.Errorf("%s: result=%+v error=%v", id, result, err)
+			}
+		}()
+	}
+	wg.Wait()
+	close(errors)
+	for err := range errors {
+		t.Fatal(err)
+	}
+	out := bhTestCall(t, a, "bughunter_leads", `{"target":"lab.invalid"}`, "lab.invalid")
+	rows := out["leads"].([]any)
+	if len(rows) != 2 || rows[0].(map[string]any)["status"] != "investigating" || rows[1].(map[string]any)["status"] != "investigating" {
+		t.Fatalf("concurrent updates lost a lead state: %+v", out)
+	}
+}
+
+func TestBugHunterInputSchemaLimitsAreEnforcedInsideBridge(t *testing.T) {
+	a := bugHunterAdapter{workspace: t.TempDir()}
+	for _, tc := range []struct{ name, input string }{
+		{"bughunter_program", `{"handle":"` + strings.Repeat("a", 65) + `"}`},
+		{"bughunter_memory_search", `{"query":"` + strings.Repeat("a", 257) + `"}`},
+		{"bughunter_scope_check", `{"target":"` + strings.Repeat("a", 254) + `"}`},
+	} {
+		result, err := a.call(t.Context(), sandbox.MCPRequest{Name: a.toolName(tc.name),
+			Input: json.RawMessage(tc.input), ScopeDomains: []string{"lab.invalid"}})
+		if err != nil || !result.IsError {
+			t.Fatalf("%s admitted oversized input: result=%+v error=%v", tc.name, result, err)
+		}
 	}
 }
 

@@ -22,6 +22,7 @@ import (
 
 	"github.com/Autumn-27/artex/sandbox"
 	actool "github.com/Autumn-27/norma/tool"
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -247,8 +248,11 @@ func validateBugHunterInput(schema map[string]any, input map[string]json.RawMess
 		switch spec["type"] {
 		case "string":
 			var value string
-			if json.Unmarshal(raw, &value) != nil || len(value) > 512 {
+			if json.Unmarshal(raw, &value) != nil {
 				return errors.New("invalid string")
+			}
+			if max, ok := spec["maxLength"].(int); ok && len(value) > max {
+				return errors.New("long string")
 			}
 			if min, ok := spec["minLength"].(int); ok && len(value) < min {
 				return errors.New("short string")
@@ -258,12 +262,21 @@ func validateBugHunterInput(schema map[string]any, input map[string]json.RawMess
 			}
 		case "integer":
 			var value int
-			if json.Unmarshal(raw, &value) != nil || value < 1 || value > 50 {
+			if json.Unmarshal(raw, &value) != nil {
+				return errors.New("invalid integer")
+			}
+			if min, ok := spec["minimum"].(int); ok && value < min {
+				return errors.New("small integer")
+			}
+			if max, ok := spec["maximum"].(int); ok && value > max {
 				return errors.New("invalid limit")
 			}
 		case "array":
 			var values []string
-			if json.Unmarshal(raw, &values) != nil || len(values) > 16 {
+			if json.Unmarshal(raw, &values) != nil {
+				return errors.New("invalid array")
+			}
+			if max, ok := spec["maxItems"].(int); ok && len(values) > max {
 				return errors.New("invalid array")
 			}
 		}
@@ -325,9 +338,9 @@ func bhTargetKey(target string) string {
 	return fmt.Sprintf("scope-%x", sum[:12])
 }
 
-// All artifact access begins at the task's mounted workspace. os.Root prevents
-// symlinks and path traversal from leaving that workspace, including when a
-// target-controlled file is swapped while a read is in progress.
+// All artifact access begins at the task's mounted workspace. os.Root confines
+// initial setup; individual paths are opened component by component without
+// following symlinks so a concurrent replacement cannot switch target trees.
 func (a bugHunterAdapter) root(create bool) (*os.Root, error) {
 	workspace, err := os.OpenRoot(a.workspace)
 	if err != nil {
@@ -340,6 +353,9 @@ func (a bugHunterAdapter) root(create bool) (*os.Root, error) {
 		}
 	}
 	st, err := workspace.Lstat(bugHunterDataDir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, fs.ErrNotExist
+	}
 	if err != nil || !st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
 		return nil, errors.New("task BugHunter artifact root is unavailable")
 	}
@@ -354,13 +370,8 @@ func (a bugHunterAdapter) read(rel string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer root.Close()
-	if err := bhRejectSymlinkPath(root, rel); errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
-	} else if err != nil {
-		return nil, err
-	}
-	f, err := root.Open(rel)
+	_ = root.Close()
+	f, err := bhOpenNoFollow(a.workspace, path.Join(bugHunterDataDir, rel), unix.O_RDONLY, 0)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}
@@ -368,8 +379,39 @@ func (a bugHunterAdapter) read(rel string) ([]byte, error) {
 		return nil, err
 	}
 	defer f.Close()
+	return bhReadBounded(f)
+}
+
+// bhOpenNoFollow pins each directory before opening the next component. A
+// single Lstat followed by OpenRoot would still permit an in-workspace symlink
+// swap between the two calls.
+func bhOpenNoFollow(workspace, rel string, flags, perm int) (*os.File, error) {
+	if !fs.ValidPath(rel) || rel == "." {
+		return nil, errors.New("invalid artifact path")
+	}
+	fd, err := unix.Open(workspace, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	components := strings.Split(rel, "/")
+	for i, component := range components {
+		openFlags := unix.O_RDONLY | unix.O_DIRECTORY
+		if i == len(components)-1 {
+			openFlags = flags | unix.O_NONBLOCK
+		}
+		next, openErr := unix.Openat(fd, component, openFlags|unix.O_NOFOLLOW|unix.O_CLOEXEC, uint32(perm))
+		_ = unix.Close(fd)
+		if openErr != nil {
+			return nil, openErr
+		}
+		fd = next
+	}
+	return os.NewFile(uintptr(fd), rel), nil
+}
+
+func bhReadBounded(f *os.File) ([]byte, error) {
 	st, err := f.Stat()
-	if err != nil || !st.Mode().IsRegular() || st.Size() > bugHunterReadLimit {
+	if err != nil || !st.Mode().IsRegular() || !bhSingleLink(st) || st.Size() > bugHunterReadLimit {
 		return nil, errors.New("artifact is not a bounded regular file")
 	}
 	b, err := io.ReadAll(io.LimitReader(f, bugHunterReadLimit+1))
@@ -379,22 +421,9 @@ func (a bugHunterAdapter) read(rel string) ([]byte, error) {
 	return b, nil
 }
 
-func bhRejectSymlinkPath(root *os.Root, rel string) error {
-	if !fs.ValidPath(rel) || rel == "." {
-		return errors.New("invalid artifact path")
-	}
-	current := ""
-	for _, component := range strings.Split(rel, "/") {
-		current = path.Join(current, component)
-		st, err := root.Lstat(current)
-		if err != nil {
-			return err
-		}
-		if st.Mode()&os.ModeSymlink != 0 {
-			return errors.New("artifact symlink is not allowed")
-		}
-	}
-	return nil
+func bhSingleLink(st os.FileInfo) bool {
+	stat, ok := st.Sys().(*syscall.Stat_t)
+	return ok && stat.Nlink == 1
 }
 
 func bhLines(raw []byte, limit int) (int, []string) {
@@ -607,19 +636,16 @@ func (a bugHunterAdapter) reconList(short, target string, limit int) (any, error
 	}
 	total, items := bhLines(raw, limit)
 	return map[string]any{"status": "completed", "target": target, "source": "task_workspace",
-		"path": path.Join("recon", target, used), "total": total, "items": items}, nil
+		"path": bhArtifactPath(target, used), "total": total, "items": items}, nil
 }
 
-func (a bugHunterAdapter) subroot(rel string) (*os.Root, error) {
+func (a bugHunterAdapter) subroot(rel string) (*os.File, error) {
 	root, err := a.root(false)
 	if err != nil {
 		return nil, err
 	}
-	defer root.Close()
-	if err := bhRejectSymlinkPath(root, rel); err != nil {
-		return nil, err
-	}
-	return root.OpenRoot(rel)
+	_ = root.Close()
+	return bhOpenNoFollow(a.workspace, path.Join(bugHunterDataDir, rel), unix.O_RDONLY|unix.O_DIRECTORY, 0)
 }
 
 func (a bugHunterAdapter) listFiles(rel string, limit int, suffixes []string) ([]string, error) {
@@ -633,38 +659,63 @@ func (a bugHunterAdapter) listFiles(rel string, limit int, suffixes []string) ([
 	defer root.Close()
 	var files []string
 	visited := 0
-	err = fs.WalkDir(root.FS(), ".", func(name string, entry fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		visited++
-		if visited > 2000 {
-			return errors.New("too many task artifact paths")
-		}
-		if len(files) >= limit {
-			return fs.SkipAll
-		}
-		if entry.IsDir() {
-			if strings.Count(name, "/") >= 3 {
-				return fs.SkipDir
-			}
-			return nil
-		}
-		if !entry.Type().IsRegular() {
-			return nil
-		}
-		for _, ext := range suffixes {
-			if strings.HasSuffix(name, ext) {
-				files = append(files, name)
-				break
-			}
-		}
-		return nil
-	})
+	err = bhWalkFiles(root, "", 0, limit, suffixes, &visited, &files)
 	if err != nil {
 		return nil, err
 	}
 	return files, nil
+}
+
+func bhWalkFiles(dir *os.File, prefix string, depth, limit int, suffixes []string, visited *int, files *[]string) error {
+	remaining := 2001 - *visited
+	if remaining <= 0 {
+		return errors.New("too many task artifact paths")
+	}
+	entries, err := dir.ReadDir(remaining)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return err
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+	for _, entry := range entries {
+		*visited++
+		if *visited > 2000 {
+			return errors.New("too many task artifact paths")
+		}
+		if len(*files) >= limit {
+			return nil
+		}
+		name := path.Join(prefix, entry.Name())
+		if entry.IsDir() {
+			if depth >= 3 {
+				continue
+			}
+			fd, err := unix.Openat(int(dir.Fd()), entry.Name(), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+			if err != nil {
+				return err
+			}
+			child := os.NewFile(uintptr(fd), name)
+			err = bhWalkFiles(child, name, depth+1, limit, suffixes, visited, files)
+			_ = child.Close()
+			if err != nil {
+				return err
+			}
+			continue
+		}
+		var stat unix.Stat_t
+		if err := unix.Fstatat(int(dir.Fd()), entry.Name(), &stat, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+			return err
+		}
+		if stat.Mode&unix.S_IFMT != unix.S_IFREG || stat.Nlink != 1 {
+			continue
+		}
+		for _, ext := range suffixes {
+			if strings.HasSuffix(name, ext) {
+				*files = append(*files, name)
+				break
+			}
+		}
+	}
+	return nil
 }
 
 func (a bugHunterAdapter) listFindings(target string, limit int) (any, error) {
@@ -684,34 +735,15 @@ func (a bugHunterAdapter) getFinding(target, requested string) (any, error) {
 	if !fs.ValidPath(requested) || requested == "." {
 		return map[string]any{"status": "denied", "reason": "finding path must stay inside this target"}, nil
 	}
-	root, err := a.subroot(path.Join("findings", bhTargetKey(target)))
-	if errors.Is(err, fs.ErrNotExist) {
+	raw, err := a.read(path.Join("findings", bhTargetKey(target), requested))
+	if errors.Is(err, fs.ErrNotExist) || err == nil && raw == nil {
 		return map[string]any{"status": "not_found", "target": target}, nil
 	}
-	if err != nil {
-		return nil, err
-	}
-	defer root.Close()
-	if err := bhRejectSymlinkPath(root, requested); errors.Is(err, fs.ErrNotExist) {
-		return map[string]any{"status": "not_found", "target": target}, nil
-	} else if err != nil {
+	if errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR) {
 		return map[string]any{"status": "denied", "reason": "finding path is not an in-target regular path"}, nil
 	}
-	f, err := root.Open(requested)
-	if errors.Is(err, fs.ErrNotExist) {
-		return map[string]any{"status": "not_found", "target": target}, nil
-	}
 	if err != nil {
 		return nil, err
-	}
-	defer f.Close()
-	st, err := f.Stat()
-	if err != nil || !st.Mode().IsRegular() || st.Size() > bugHunterReadLimit {
-		return map[string]any{"status": "denied", "reason": "finding file is not a bounded regular file"}, nil
-	}
-	raw, err := io.ReadAll(io.LimitReader(f, bugHunterReadLimit+1))
-	if err != nil || len(raw) > bugHunterReadLimit {
-		return nil, errors.New("finding read failed")
 	}
 	preview := bhRedact(string(raw))
 	if len(preview) > 8000 {
@@ -726,9 +758,17 @@ func (a bugHunterAdapter) validation(target string) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	if len(raw) == 0 {
+		return map[string]any{"status": "insufficient_data", "target": target,
+			"validation": nil, "reason": "no task-local validation artifact"}, nil
+	}
 	value, err := bhJSON(raw)
 	if err != nil {
 		return nil, err
+	}
+	if value == nil {
+		return map[string]any{"status": "insufficient_data", "target": target,
+			"validation": nil, "reason": "task-local validation artifact contains no evidence"}, nil
 	}
 	return map[string]any{"status": "completed", "target": target, "validation": value,
 		"source": "task_workspace", "content_sha256": bhDigest(raw)}, nil
@@ -744,7 +784,8 @@ func (a bugHunterAdapter) evidence(target string) (any, error) {
 		return nil, err
 	}
 	if value == nil {
-		return map[string]any{"status": "completed", "target": target, "evidence_type": "UNVERIFIED"}, nil
+		return map[string]any{"status": "insufficient_data", "target": target,
+			"evidence_type": "UNVERIFIED", "reason": "no task-local validation evidence"}, nil
 	}
 	return map[string]any{"status": "completed", "target": target, "evidence_type": "STORED",
 		"validation": value, "content_sha256": bhDigest(raw)}, nil
@@ -763,6 +804,11 @@ func (a bugHunterAdapter) reports(target, findingID string) (any, error) {
 			}
 		}
 		files = filtered
+	}
+	if len(files) == 0 {
+		return map[string]any{"status": "insufficient_data", "target": target,
+			"reports": []string{}, "reason": "no task-local report draft",
+			"source": "task_workspace", "no_auto_submit": true}, nil
 	}
 	return map[string]any{"status": "completed", "target": target, "reports": files,
 		"source": "task_workspace", "no_auto_submit": true}, nil
@@ -845,7 +891,20 @@ func (a bugHunterAdapter) leadRows(target string) ([]map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return bhRows(raw)
+	return bhLeadRows(raw, target)
+}
+
+func bhLeadRows(raw []byte, target string) ([]map[string]any, error) {
+	rows, err := bhRows(raw)
+	if err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		if row["target"] != target {
+			return nil, errors.New("lead artifact contains a foreign target")
+		}
+	}
+	return rows, nil
 }
 
 func bhLeadRank(row map[string]any) int {
@@ -907,21 +966,37 @@ func (a bugHunterAdapter) updateLead(ctx context.Context, target string, in map[
 	if err != nil {
 		return nil, err
 	}
-	defer root.Close()
-	if err := root.MkdirAll("memory/leads", 0700); err != nil {
-		return nil, err
-	}
-	leadsRoot, err := root.OpenRoot("memory/leads")
+	_ = root.Close()
+	dataDir, err := bhOpenNoFollow(a.workspace, bugHunterDataDir, unix.O_RDONLY|unix.O_DIRECTORY, 0)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("open BugHunter directory: %w", err)
 	}
-	defer leadsRoot.Close()
+	defer dataDir.Close()
+	memoryDir, err := bhMkdirChild(dataDir, "memory")
+	if err != nil {
+		return nil, fmt.Errorf("open memory directory: %w", err)
+	}
+	defer memoryDir.Close()
+	leadsDir, err := bhMkdirChild(memoryDir, "leads")
+	if err != nil {
+		return nil, fmt.Errorf("open leads directory: %w", err)
+	}
+	defer leadsDir.Close()
 	key := bhTargetKey(target)
-	lock, err := leadsRoot.OpenFile(key+".jsonl.lock", os.O_CREATE|os.O_RDWR, 0600)
-	if err != nil {
-		return nil, err
+	lockFD, err := unix.Openat(int(leadsDir.Fd()), key+".jsonl.lock",
+		unix.O_CREAT|unix.O_EXCL|unix.O_RDWR|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0600)
+	if errors.Is(err, unix.EEXIST) {
+		lockFD, err = unix.Openat(int(leadsDir.Fd()), key+".jsonl.lock",
+			unix.O_RDWR|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	}
+	if err != nil {
+		return nil, fmt.Errorf("open lead lock: %w", err)
+	}
+	lock := os.NewFile(uintptr(lockFD), key+".jsonl.lock")
 	defer lock.Close()
+	if st, err := lock.Stat(); err != nil || !st.Mode().IsRegular() || !bhSingleLink(st) {
+		return nil, errors.New("lead lock is not a regular file")
+	}
 	for {
 		err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 		if err == nil {
@@ -937,7 +1012,11 @@ func (a bugHunterAdapter) updateLead(ctx context.Context, target string, in map[
 		}
 	}
 	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
-	rows, err := a.leadRows(target)
+	raw, err := bhReadFromDir(leadsDir, key+".jsonl")
+	if err != nil {
+		return nil, fmt.Errorf("read lead ledger: %w", err)
+	}
+	rows, err := bhLeadRows(raw, target)
 	if err != nil {
 		return nil, err
 	}
@@ -973,10 +1052,12 @@ func (a bugHunterAdapter) updateLead(ctx context.Context, target string, in map[
 		return nil, errors.New("lead ledger exceeds write limit")
 	}
 	tmpName := fmt.Sprintf("%s.jsonl.tmp.%d.%d", key, os.Getpid(), time.Now().UnixNano())
-	f, err := leadsRoot.OpenFile(tmpName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	tmpFD, err := unix.Openat(int(leadsDir.Fd()), tmpName,
+		unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0600)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("create lead temp file: %w", err)
 	}
+	f := os.NewFile(uintptr(tmpFD), tmpName)
 	if _, err = f.Write(encoded); err == nil {
 		err = f.Sync()
 	}
@@ -984,23 +1065,42 @@ func (a bugHunterAdapter) updateLead(ctx context.Context, target string, in map[
 		err = closeErr
 	}
 	if err != nil {
-		_ = leadsRoot.Remove(tmpName)
+		_ = unix.Unlinkat(int(leadsDir.Fd()), tmpName, 0)
 		return nil, err
 	}
-	if err := leadsRoot.Rename(tmpName, key+".jsonl"); err != nil {
-		_ = leadsRoot.Remove(tmpName)
-		return nil, err
+	if err := unix.Renameat(int(leadsDir.Fd()), tmpName, int(leadsDir.Fd()), key+".jsonl"); err != nil {
+		_ = unix.Unlinkat(int(leadsDir.Fd()), tmpName, 0)
+		return nil, fmt.Errorf("replace lead ledger: %w", err)
 	}
-	dir, err := leadsRoot.Open(".")
-	if err == nil {
-		err = dir.Sync()
-		_ = dir.Close()
-	}
-	if err != nil {
+	if err := unix.Fsync(int(leadsDir.Fd())); err != nil {
 		return nil, err
 	}
 	return map[string]any{"status": "completed", "target": target, "lead_id": leadID, "new_status": status,
 		"source": "task_workspace"}, nil
+}
+
+func bhMkdirChild(dir *os.File, name string) (*os.File, error) {
+	if err := unix.Mkdirat(int(dir.Fd()), name, 0700); err != nil && !errors.Is(err, unix.EEXIST) {
+		return nil, err
+	}
+	fd, err := unix.Openat(int(dir.Fd()), name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	return os.NewFile(uintptr(fd), name), nil
+}
+
+func bhReadFromDir(dir *os.File, name string) ([]byte, error) {
+	fd, err := unix.Openat(int(dir.Fd()), name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	f := os.NewFile(uintptr(fd), name)
+	defer f.Close()
+	return bhReadBounded(f)
 }
 
 func (a bugHunterAdapter) program(short, handle string) (any, error) {
