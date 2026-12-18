@@ -124,7 +124,7 @@ func TestExternalResponseBoundaries(t *testing.T) {
 				w.WriteHeader(tt.code)
 				io.WriteString(w, tt.body)
 			}))
-			got := toolResult(t, s, "artex_external_preflight", "{}", tt.name != "redacted")
+			got := toolResult(t, s, "artex_external_task_state", `{`+leaseFields+`}`, tt.name != "redacted")
 			if !strings.Contains(got, tt.want) || strings.Contains(got, "other") || calls.Load() != 1 {
 				t.Errorf("unsafe or missing result: %q", got)
 			}
@@ -214,7 +214,9 @@ func TestExternalCatalogAndPanelFlow(t *testing.T) {
 	steps := []struct {
 		name, args, method, path, body, response string
 	}{
-		{"preflight", "{}", "GET", "/api/health", "", `{"ready":true}`},
+		{"preflight", "{}", "GET", "/api/health", "", `{"ok":true}`},
+		{"preflight_ready", "", "GET", "/api/ready", "", `{"ready":true}`},
+		{"preflight_panel", "", "GET", "/", "", `<html>ARTEX</html>`},
 		{"controller_attach", `{"task_id":"12","harness":"fixture","session_id":"main","model":"test"}`, "POST", task + "/controllers", `{"harness":"fixture","model":"test","session_id":"main"}`, `{` + leaseBody + `}`},
 		{"task_state", `{` + leaseFields + `}`, "GET", task + "/state?" + query, "", `{"capacity":1,"target_gate":true,"turbo":false}`},
 		{"instructions_poll", `{` + leaseFields + `,"cursor":0,"limit":2}`, "GET", task + "/instructions?controller_id=7&cursor=0&lease_epoch=2&limit=2", "", `{"instructions":[{"instruction_id":5,"text":"review"}],"next_cursor":1}`},
@@ -240,7 +242,7 @@ func TestExternalCatalogAndPanelFlow(t *testing.T) {
 		want := steps[index]
 		index++
 		auth := "Bearer " + testToken
-		if want.name == "preflight" {
+		if want.name == "preflight" || want.name == "preflight_ready" || want.name == "preflight_panel" {
 			auth = ""
 		}
 		if r.Header.Get("Authorization") != auth || r.URL.RequestURI() != want.path || r.Method != want.method {
@@ -255,6 +257,9 @@ func TestExternalCatalogAndPanelFlow(t *testing.T) {
 		}
 		if want.name == "call_submit" {
 			w.WriteHeader(http.StatusAccepted)
+		}
+		if want.name == "preflight_panel" {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		}
 		io.WriteString(w, want.response)
 	}))
@@ -277,12 +282,37 @@ func TestExternalCatalogAndPanelFlow(t *testing.T) {
 		}
 	}
 	for _, step := range steps {
+		if step.name == "preflight_ready" || step.name == "preflight_panel" {
+			continue
+		}
 		got := toolResult(t, s, "artex_external_"+step.name, step.args, false)
 		var result struct {
-			Data json.RawMessage `json:"untrusted_data"`
+			Data    json.RawMessage `json:"untrusted_data"`
+			Adapter struct {
+				PanelURL string `json:"panel_url"`
+			} `json:"adapter"`
 		}
 		if err := json.Unmarshal([]byte(got), &result); err != nil {
 			t.Fatal(err)
+		}
+		if step.name == "preflight" {
+			var p struct {
+				API                 string `json:"api"`
+				PostgreSQL          string `json:"postgresql"`
+				SandboxRunner       string `json:"sandbox_runner"`
+				PanelHTTP           string `json:"panel_http"`
+				PanelURL            string `json:"panel_url"`
+				NextAction          string `json:"next_action"`
+				PanelVerified       bool   `json:"panel_verified"`
+				MCPCanStartServices bool   `json:"mcp_can_start_services"`
+			}
+			if err := json.Unmarshal(result.Data, &p); err != nil || p.API != "healthy" || p.PostgreSQL != "ready" || p.SandboxRunner != "unknown" || p.PanelHTTP != "html_served" || p.PanelURL != "https://artex.invalid" || p.PanelVerified || p.MCPCanStartServices || p.NextAction != "attach_controller_then_check_worker" {
+				t.Fatalf("bad preflight: %s (%v)", got, err)
+			}
+			continue
+		}
+		if step.name == "controller_attach" && result.Adapter.PanelURL != "https://artex.invalid/function/tasks/detail?id=12" {
+			t.Fatalf("missing early task panel URL: %s", got)
 		}
 		if step.name == "visual_state" {
 			var v struct {

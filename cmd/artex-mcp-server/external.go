@@ -43,8 +43,8 @@ func externalOperations() []operation {
 	reason := textField("reason", 1024)
 	key := identifier("request_key")
 	return []operation{
-		{"preflight", "Read ARTEX health. This does not establish sandbox readiness, authorization or model access.", get, "/api/health", nil},
-		{"controller_attach", "Attach a harness session to an external task. Returns controller_id and lease_epoch. Model metadata is self-reported.", post, task + "/controllers",
+		{"preflight", "Check public ARTEX API and PostgreSQL readiness; return the configured panel URL and startup guide. Sandbox, UI and model readiness remain unverified.", get, "/api/health", nil},
+		{"controller_attach", "Attach a harness session to an external task. Returns controller_id, lease_epoch and the task panel URL. Model metadata is self-reported.", post, task + "/controllers",
 			[]field{taskID, session, identifier("harness"), optional(identifier("version")), optional(identifier("model")), optional(identifier("model_source"))}},
 		{"controller_heartbeat", "Read the current controller lease and expiry.", post, task + "/controllers/{controller_id}/heartbeat", lease},
 		{"controller_detach", "Revoke this controller lease and close its intents without completing the task.", post, task + "/controllers/{controller_id}/detach", lease},
@@ -287,6 +287,9 @@ func (s *mcpServer) callExternal(ctx context.Context, name string, raw json.RawM
 	if op.name == "task_create" {
 		return s.createAndPair(ctx, op.path, values)
 	}
+	if op.name == "preflight" {
+		return s.client.preflight(ctx)
+	}
 
 	// Health is public. Every other operation needs a task bearer, never
 	// the operator session, even if pairing failed or is still in progress.
@@ -332,6 +335,13 @@ func (s *mcpServer) callExternal(ctx context.Context, name string, raw json.RawM
 		if err != nil {
 			return "", err
 		}
+	}
+	if op.name == "controller_attach" {
+		panel, err := json.Marshal(map[string]string{"panel_url": s.client.baseURL + "/function/tasks/detail?id=" + taskID.String()})
+		if err != nil {
+			return "", err
+		}
+		return `{"untrusted_data":` + data + `,"adapter":` + string(panel) + `}`, nil
 	}
 	return `{"untrusted_data":` + data + `}`, nil
 }
