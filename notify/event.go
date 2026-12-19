@@ -60,7 +60,7 @@ func (i Item) Title() string {
 	if i.VulnClass != "" {
 		return i.VulnClass
 	}
-	return "(unnamed vulnerability)"
+	return "(unnamed finding)"
 }
 
 // Message is the complete content of one channel send.

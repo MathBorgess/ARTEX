@@ -42,6 +42,9 @@ func TestCompactFindingIncludesStatus(t *testing.T) {
 	if m["status"] != "false_positive" {
 		t.Fatalf("status: %#v", m["status"])
 	}
+	if m["triage_status_known"] != true {
+		t.Fatalf("known triage status not marked: %#v", m)
+	}
 	if m["vulnclass"] != "sqli" || m["severity"] != "high" || m["summary"] != "SQLi on /search" {
 		t.Fatalf("fields: %#v", m)
 	}
@@ -50,6 +53,9 @@ func TestCompactFindingIncludesStatus(t *testing.T) {
 	m = compactFinding(&db.Node{ID: 8, State: "confirmed", Payload: plain})
 	if _, ok := m["status"]; ok {
 		t.Fatalf("empty payload should omit status: %#v", m)
+	}
+	if m["triage_status_known"] != false {
+		t.Fatalf("legacy finding without triage status must remain unknown: %#v", m)
 	}
 }
 

@@ -478,7 +478,7 @@ func TestMarkdownLeavesOutTriagedFindings(t *testing.T) {
 		4: {FindingMeta: db.FindingMeta{ID: 40, Status: db.FindingIgnored}},
 	}
 	md := Markdown(Input{Title: "t", Findings: findings, Quality: rows})
-	for _, want := range []string{"Confirmed findings: **2**", "real-idor", "fixed-ssrf",
+	for _, want := range []string{"Recorded findings: **2**", "real-idor", "fixed-ssrf",
 		"Left out after triage (false positive, duplicate or ignored): 3"} {
 		if !strings.Contains(md, want) {
 			t.Errorf("missing %q in\n%s", want, md)
@@ -492,7 +492,7 @@ func TestMarkdownLeavesOutTriagedFindings(t *testing.T) {
 
 	// Every finding triaged away: the report says nothing was confirmed.
 	md = Markdown(Input{Title: "t", Findings: []*db.Node{triaged(2, "fp-sqli", db.FindingFalsePositive)}})
-	if !strings.Contains(md, "Confirmed findings: **0**") || !strings.Contains(md, "_No vulnerabilities confirmed this time._") {
+	if !strings.Contains(md, "Recorded findings: **0**") || !strings.Contains(md, "_No vulnerabilities confirmed this time._") {
 		t.Errorf("all-triaged report still claims findings:\n%s", md)
 	}
 }

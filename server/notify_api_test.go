@@ -451,7 +451,7 @@ func TestNotifyDigestBatchesMultipleFindingsIntoOneMessage(t *testing.T) {
 		t.Fatalf("three findings should be digested into one message, actually sent %d", got)
 	}
 	text := markdownText(t, hook.last(t))
-	if !strings.Contains(text, "in the last 30 minutes") || !strings.Contains(text, "3 new vulnerabilities") {
+	if !strings.Contains(text, "in the last 30 minutes") || !strings.Contains(text, "3 finding updates") {
 		t.Fatalf("digest message is missing the count/time-window wording:\n%s", text)
 	}
 	for i := 1; i <= 3; i++ {
