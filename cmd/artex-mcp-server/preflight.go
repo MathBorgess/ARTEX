@@ -52,12 +52,14 @@ func (c *apiClient) panelHTTP(ctx context.Context) string {
 	return "unknown"
 }
 
-// preflight reports only observed API and PostgreSQL state. It does not test
-// the UI, sandbox runner, task authorization or external model access.
+// preflight reports only public HTTP observations. It does not test the UI in
+// a browser, sandbox runner, task authorization or external model access.
 func (c *apiClient) preflight(ctx context.Context) (string, error) {
 	report := struct {
 		API                 string   `json:"api"`
+		APIHTTPStatus       *int     `json:"api_http_status"`
 		PostgreSQL          string   `json:"postgresql"`
+		ReadyHTTPStatus     *int     `json:"ready_http_status"`
 		SandboxRunner       string   `json:"sandbox_runner"`
 		PanelHTTP           string   `json:"panel_http"`
 		PanelURL            string   `json:"panel_url"`
@@ -66,6 +68,7 @@ func (c *apiClient) preflight(ctx context.Context) (string, error) {
 		StartupGuide        string   `json:"startup_guide"`
 		NextAction          string   `json:"next_action"`
 		OperatorSteps       []string `json:"operator_steps"`
+		ResumeSteps         []string `json:"resume_steps"`
 	}{
 		API:           "unavailable",
 		PostgreSQL:    "unknown",
@@ -79,9 +82,17 @@ func (c *apiClient) preflight(ctx context.Context) (string, error) {
 			"Follow INSTALL.md to start the ARTEX stack, including PostgreSQL, the API, web UI and sandbox runner.",
 			"Repeat artex_external_preflight before attaching a controller.",
 		},
+		ResumeSteps: []string{
+			"Require a recent artex_external_preflight result with api=healthy, postgresql=ready and panel_http=html_served; repeat it after any repair. HTML alone does not verify the dashboard in a browser.",
+			"Attach the harness with artex_external_controller_attach (pair the task first in bootstrap mode), then show adapter.panel_url to the operator.",
+			"Read artex_external_task_state, create an in-scope intent, open its worker context and read artex_external_worker_tools to check the live catalog and runner availability.",
+			"Only then submit in-scope worker calls; reconcile each call status and obtain any required panel approval before treating its output as evidence.",
+		},
 	}
 	code, data, observed := c.publicProbe(ctx, "/api/health")
 	if observed {
+		apiCode := code
+		report.APIHTTPStatus = &apiCode
 		var health struct {
 			OK bool `json:"ok"`
 		}
@@ -100,6 +111,8 @@ func (c *apiClient) preflight(ctx context.Context) (string, error) {
 	if report.API == "healthy" {
 		code, data, observed = c.publicProbe(ctx, "/api/ready")
 		if observed {
+			readyCode := code
+			report.ReadyHTTPStatus = &readyCode
 			var ready struct {
 				Ready bool `json:"ready"`
 			}
@@ -140,6 +153,9 @@ func (c *apiClient) preflight(ctx context.Context) (string, error) {
 				"Repeat artex_external_preflight before attaching a controller.",
 			}
 		}
+	}
+	if report.NextAction != "attach_controller_then_check_worker" {
+		report.OperatorSteps = append([]string{"The MCP adapter cannot start ARTEX, PostgreSQL, the panel or Colima. Ask the operator whether to activate or repair local services before changing the host."}, report.OperatorSteps...)
 	}
 	out, err := json.Marshal(report)
 	if err != nil {

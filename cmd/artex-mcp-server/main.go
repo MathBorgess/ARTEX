@@ -235,7 +235,7 @@ func newMCPServer(client *apiClient) *mcpServer {
 		tools: []mcpTool{
 			{
 				Name:        "artex_health",
-				Description: "Check ARTEX server health, version, and build commit.",
+				Description: "Check ARTEX server health. Version and build commit are returned only with an authenticated session.",
 				InputSchema: obj(map[string]any{}),
 				Annotations: ro,
 			},
@@ -253,7 +253,7 @@ func newMCPServer(client *apiClient) *mcpServer {
 			},
 			{
 				Name:        "artex_create_task",
-				Description: "Create a new ARTEX task with a target description, goal, and optional task_mode ('goal' or 'coverage') and coverage_profile ('web_api', 'auth_access', 'recon_surface').",
+				Description: "Create an internally controlled ARTEX task using ARTEX's configured models, not the MCP harness model. For external harness control, configure ARTEX_EXTERNAL_MODE=1 and use artex_external_task_create or create an External harness task in the panel. Accepts a target description, goal, and optional task_mode ('goal' or 'coverage') and coverage_profile ('web_api', 'auth_access', 'recon_surface').",
 				InputSchema: obj(map[string]any{
 					"name":             str("optional display name for the task"),
 					"description":      str("target scope, context, and instructions"),
