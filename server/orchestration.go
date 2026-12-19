@@ -432,7 +432,7 @@ func (s *Server) toolGetTaskGraph() actool.CoreTool {
 }
 
 func (s *Server) toolListTaskFindings() actool.CoreTool {
-	return roTool("list_task_findings", "Read the confirmed vulnerabilities of the given task (with flags/PoCs; each carries id/task_id/intent_id/vulnclass/severity/summary/status), selecting the task via task_id.",
+	return roTool("list_task_findings", "Read all reported finding records of the given task, including untriaged or invalidated entries (id/task_id/intent_id/vulnclass/severity/summary/state/status/triage_status_known). A legacy node state of confirmed does not prove independent verification; inspect status and full evidence before making a claim. Select the task via task_id.",
 		objSchema(map[string]any{"task_id": strParam("task id")}, "task_id"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			return s.delegateToTask(ctx, in, (*agent.ToolSet).ListFindingsTool)

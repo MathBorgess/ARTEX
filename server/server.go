@@ -336,6 +336,10 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 			log.Printf("[tools] seed DNSLog failed: %v", err)
 		}
 		s.seedOrchestrationTools() // seed P2 cross-task orchestration tools into the tools table (bindable per agent)
+		// Run after older finding-schema backfills: exact-contract admission must
+		// see the final stock row on the first restart of an existing database.
+		upgradeFindingToolContracts(m.pg, agent.BuiltinToolSeeds())
+		s.upgradeTaskFindingToolContract()
 		if err := s.seedFindingRetester(); err != nil {
 			log.Printf("[retester] seed: %v", err)
 		}
@@ -5254,7 +5258,7 @@ func (s *Server) fallbackChat(t *Task, msg string) string {
 		}
 		fnd, _ := t.Store.ListAllByKind(db.KindFinding, 1000)
 		fr, _ := t.Store.Frontier(1000)
-		return fmt.Sprintf("(rule mode, no LLM configured) Current situation: assets %d, open intents %d, confirmed findings %d.\nAvailable commands: \"intent ...\" injects an intent, \"hint ...\" leaves the planner a hint.", assets, len(fr), len(fnd))
+		return fmt.Sprintf("(rule mode, no LLM configured) Current situation: assets %d, open intents %d, recorded findings %d.\nAvailable commands: \"intent ...\" injects an intent, \"hint ...\" leaves the planner a hint.", assets, len(fr), len(fnd))
 	}
 }
 

@@ -84,7 +84,7 @@ const KIND_META: Record<string, KindMeta> = {
     chip: "bg-amber-500/15 text-amber-600 dark:text-amber-400",
   },
   finding: {
-    label: t("Vulnerability"),
+    label: t("Finding"),
     icon: BugIcon,
     dot: "bg-rose-500",
     chip: "bg-rose-500/15 text-rose-600 dark:text-rose-400",
@@ -124,7 +124,8 @@ const STATE_META: Record<string, Record<string, { label: string; tone: Tone }>> 
     dismissed: { label: t("Dismissed"), tone: "slate" },
   },
   finding: {
-    confirmed: { label: t("Confirmed"), tone: "red" },
+    // Legacy graph state says "confirmed" on registration, before triage.
+    confirmed: { label: t("Reported"), tone: "amber" },
     dismissed: { label: t("Excluded"), tone: "slate" },
   },
   hint: {

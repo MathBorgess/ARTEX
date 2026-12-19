@@ -1239,7 +1239,7 @@ export function OverviewTab({ taskId, external }: { taskId: string; external: bo
           <CardContent className="grid grid-cols-2 gap-3 text-sm">
             <div>
               <div className="text-2xl font-semibold tabular-nums text-red-600">{taskFindings.length}</div>
-              <div className="text-xs text-muted-foreground">{t("Confirmed vulnerabilities")}</div>
+              <div className="text-xs text-muted-foreground">{t("Recorded findings")}</div>
             </div>
             <div>
               <div className="text-2xl font-semibold tabular-nums text-blue-600">{running.length}</div>
@@ -1321,7 +1321,7 @@ export function OverviewTab({ taskId, external }: { taskId: string; external: bo
       {/* Stat cards */}
       <div className="grid grid-cols-2 gap-4 lg:grid-cols-3">
         <StatCard label={t("Open intents")} value={open.length} icon={ShieldCheckIcon} sub={t("frontier open")} />
-        <StatCard label={t("Confirmed findings")} value={taskFindings.length} icon={BugIcon} sub={t("this task")} />
+        <StatCard label={t("Recorded findings")} value={taskFindings.length} icon={BugIcon} sub={t("this task")} />
         <StatCard
           label={t("Total intents")}
           value={intents.length}

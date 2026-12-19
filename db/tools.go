@@ -104,6 +104,21 @@ func (d *DB) RefreshToolDefaults(key, desc string, schema json.RawMessage) error
 	return err
 }
 
+// UpgradeBuiltinToolContractIfUnmodified advances a code-default description
+// and schema without overwriting an operator edit. Bindings, enabled/deferred
+// state and all other row fields stay intact. A customized row continues to
+// fail the external worker's exact-contract admission check.
+func (d *DB) UpgradeBuiltinToolContractIfUnmodified(key, oldDesc string, oldSchema json.RawMessage, newDesc string, newSchema json.RawMessage) (bool, error) {
+	result, err := d.Exec(`UPDATE tools SET description=$4, schema=$5::jsonb, updated_at=now()
+WHERE key=$1 AND system=true AND kind='builtin' AND description=$2 AND schema=$3::jsonb`,
+		key, oldDesc, string(oldSchema), newDesc, string(newSchema))
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	return n == 1, err
+}
+
 func scanTool(rows interface{ Scan(...any) error }) (*Tool, error) {
 	var t Tool
 	var agents []byte
