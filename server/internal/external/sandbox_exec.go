@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/agent"
@@ -51,7 +52,7 @@ func parseSandboxExecInput(raw json.RawMessage) (sandboxExecInput, error) {
 	}
 	for _, value := range input.Args {
 		for _, r := range value {
-			if r == 0 {
+			if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r) {
 				return sandboxExecInput{}, errInvalid
 			}
 		}
