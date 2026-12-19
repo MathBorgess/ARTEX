@@ -18,7 +18,7 @@ func TestTaskFindingToolContractUpgradePreservesOperatorChoices(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer pg.Close()
+	t.Cleanup(func() { _ = pg.Close() })
 
 	s := &Server{m: &Manager{pg: pg}}
 	tool := s.toolListTaskFindings()
