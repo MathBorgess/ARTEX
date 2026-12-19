@@ -109,6 +109,26 @@ coverage. A native write that reports an error after execution is marked
 and activity before considering a new call.
 
 Discovery and admission require a live task, lease, worker and sandbox.
+The optional `sandbox_exec` primitive runs one reviewed command profile in
+the task worker through `artex-runner`; it has no panel-host fallback. Set
+`ARTEX_EXTERNAL_SANDBOX_EXEC_PROFILES=fixture_printf` in the operator's
+environment to expose the first profile. Its closed input is
+`{"profile":"fixture_printf","args":["text"],"timeout_ms":1000}`:
+the runner receives `/usr/bin/printf`, fixed format `%s`, and one validated
+UTF-8 data argument of at most 256 bytes. No command string, executable path,
+shell, interpreter, user environment or interactive session is accepted.
+The profile appears only for a task with one current explicit `exact_domain`
+allow root equal to the intent target. It is an offline proof of the command
+approval circuit, not a network scanner; ARTEX's current domain egress policy
+also permits subdomains of its root. Adding a real scanner requires a separate
+argument and destination validator. Every proposed call needs a separate
+operator decision, and enabling intercept rules for `sandbox_exec` hides the
+profile until their additional model or human decisions have a nonblocking
+external contract. The broker serializes this profile against other task MCP,
+HTTP and sandbox calls across workers. A runner error, timeout, truncated or
+mismatched output becomes `unknown` and cannot be retried automatically;
+only a complete exit receipt can be `succeeded` or `failed`.
+
 `http_get` is an atomic read primitive, not the platform's legacy `WebFetch`.
 It accepts only a canonical absolute HTTP(S) URL with the current intent's
 exact host. It refuses redirects, URL or method rewrites, proxy bypass,
@@ -215,7 +235,7 @@ graph. A child intent's `source_id` links from its prior mapped intent; a root
 intent links from the exploration origin. The worker open/close transitions
 update the graph node's state. The broker does not publish SSE, export its
 ledger in archives, implement task creation or task lifecycle control, or run
-general sandbox commands. PostgreSQL tests for graph mapping, native writes
+general sandbox commands beyond the opt-in offline fixture. PostgreSQL tests for graph mapping, native writes
 and HTTP GET use
 an isolated synthetic database.
 

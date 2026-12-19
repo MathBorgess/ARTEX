@@ -83,7 +83,7 @@ func (a *arguments) UnmarshalJSON(raw []byte) error {
 }
 
 func (a arguments) valid(name string) bool {
-	if strings.HasPrefix(name, "mcp__") || externalNativeNames[name] || name == HTTPGet {
+	if strings.HasPrefix(name, "mcp__") || externalNativeNames[name] || name == HTTPGet || name == SandboxExec {
 		return len(name) <= 128 && a.Raw != "" && !secret.MatchString(a.Raw)
 	}
 	raw := a.Raw
@@ -155,6 +155,9 @@ type Worker struct {
 	MCPTools    func(context.Context) ([]actool.CoreTool, func(), error)
 	NativeTools func(context.Context, int64) ([]actool.CoreTool, func(), error)
 	HTTPTool    func(context.Context) (actool.CoreTool, error)
+	// SandboxTool is an operator-enabled, reviewed command profile. It must
+	// never resolve an arbitrary executable supplied by the controller.
+	SandboxTool func(context.Context) actool.CoreTool
 }
 
 func (w *Worker) available(id int64, target string) bool {
@@ -318,6 +321,30 @@ func (w *Worker) httpTool(ctx context.Context) actool.CoreTool {
 	return tool
 }
 
+func (w *Worker) sandboxTool(ctx context.Context) actool.CoreTool {
+	// The current broker cannot display or settle a second intercept-rule
+	// human decision. An enabled rule may also fall through to a model judge.
+	// Hide the profile in either case rather than wait inside a worker call.
+	if w == nil || w.SandboxTool == nil || w.Scope.Interceptor == nil ||
+		w.Scope.Interceptor.IsToolEnabled(SandboxExec) ||
+		w.Sandbox.RefreshScope == nil || w.Sandbox.ResolveDeny == nil ||
+		len(w.Sandbox.ScopeDomains) != 1 || len(w.Sandbox.ScopeCIDRs) != 0 || ctx.Err() != nil {
+		return nil
+	}
+	currentDomains, currentCIDRs, err := w.Sandbox.RefreshScope(ctx)
+	if err != nil || len(currentDomains) != 1 || currentDomains[0] != w.Sandbox.ScopeDomains[0] || len(currentCIDRs) != 0 {
+		return nil
+	}
+	if _, err := w.Sandbox.ResolveDeny(ctx); err != nil {
+		return nil
+	}
+	tool := w.SandboxTool(ctx)
+	if tool == nil || tool.Name() != SandboxExec {
+		return nil
+	}
+	return tool
+}
+
 func (b *Broker) catalog(ctx context.Context, id int64, intentID int64, target string) ([]toolSpec, int, []string) {
 	out := []toolSpec{}
 	bytesUsed := 0
@@ -404,6 +431,9 @@ func (b *Broker) catalog(ctx context.Context, id int64, intentID int64, target s
 	}
 	if w != nil {
 		if tool := w.httpTool(ctx); tool != nil {
+			add(toolSpec{Name: tool.Name(), Description: tool.Description(), Schema: tool.InputSchema()})
+		}
+		if tool := w.sandboxTool(ctx); tool != nil {
 			add(toolSpec{Name: tool.Name(), Description: tool.Description(), Schema: tool.InputSchema()})
 		}
 	}

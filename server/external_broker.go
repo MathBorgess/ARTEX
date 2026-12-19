@@ -112,6 +112,12 @@ func (s *Server) externalWorker(ctx context.Context, taskID int64, target string
 	}
 	if mcpEligible {
 		worker.Sandbox = mcpInfo
+		if len(mcpInfo.ScopeDomains) == 1 && len(mcpInfo.ScopeCIDRs) == 0 &&
+			s.externalSandboxExactDomain(ctx, taskID, target) {
+			worker.SandboxTool = func(callCtx context.Context) actool.CoreTool {
+				return s.externalSandboxExecTool(callCtx, taskID, target)
+			}
+		}
 		worker.MCPTools = func(callCtx context.Context) ([]actool.CoreTool, func(), error) {
 			return s.externalMCPTools(callCtx, mcpInfo, t.targetScope(0))
 		}

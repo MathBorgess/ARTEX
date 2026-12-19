@@ -115,6 +115,9 @@ services:
       # Agent execution runs in disposable per-task worker containers. The
       # runner is part of this compose file; its token must be set in .env.
       ARTEX_SANDBOX: ${ARTEX_SANDBOX:-required}
+      # Opt-in reviewed external worker command profiles; first stage accepts
+      # only fixture_printf. The task bearer cannot change this setting.
+      ARTEX_EXTERNAL_SANDBOX_EXEC_PROFILES: ${ARTEX_EXTERNAL_SANDBOX_EXEC_PROFILES:-}
       ARTEX_STATEFUL_GUARD: ${ARTEX_STATEFUL_GUARD:-on}
       # Opt-in tmux-backed interactive PTY sessions inside worker containers (off by default).
       # Note: container isolation, egress proxy, and target gate remain active, but Bash-only
