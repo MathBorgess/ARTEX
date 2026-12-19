@@ -184,3 +184,48 @@ VALUES($1,true,'block','exact_domain',$2) RETURNING id`, row.ID, target).Scan(&b
 		t.Fatal(err)
 	}
 }
+
+func TestExternalSandboxStartRequiresExactDomainAllow(t *testing.T) {
+	dsn := os.Getenv("ARTEX_PG_DSN")
+	if dsn == "" {
+		t.Skip("ARTEX_PG_DSN not set")
+	}
+	pg, err := db.Open(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pg.Close()
+	const target = "sandbox-fixture.example.test"
+	row, err := pg.CreateTaskWithOptions(target, "inspect offline fixture", db.TaskCreateOptions{
+		InterceptRules: []db.TaskInterceptRuleInput{{Enabled: true, Action: "allow", Kind: "exact_domain", Pattern: target}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = pg.DeleteTask(row.ID) }()
+	for _, tc := range []struct {
+		name, edit string
+		want       error
+	}{
+		{"exact", "", nil},
+		{"suffix", `UPDATE task_intercept_rules SET kind='domain_suffix' WHERE task_id=$1 AND action='allow'`, errForbidden},
+		{"second grant", `INSERT INTO task_intercept_rules(task_id,enabled,action,kind,pattern) VALUES($1,true,'allow','exact_domain','other.example.test')`, errForbidden},
+		{"revoked", `UPDATE task_intercept_rules SET enabled=false WHERE task_id=$1 AND action='allow'`, errForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tx, err := pg.DB.BeginTx(t.Context(), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback()
+			if tc.edit != "" {
+				if _, err := tx.ExecContext(t.Context(), tc.edit, row.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := lockPolicyForStart(t.Context(), tx, row.ID, target, SandboxExec); !errors.Is(got, tc.want) {
+				t.Fatalf("start gate = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
