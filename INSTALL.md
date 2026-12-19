@@ -132,6 +132,9 @@ Verify the volume contents, then add `--host-data-migrated` before `--project`
 to each helper command.
 The helper never copies or deletes the old files. The named volumes are external to Compose and survive
 `down`; do not run `down -v` because that can remove the PostgreSQL volume.
+Only `up`, `create`, and `run` create missing named volumes; `ps`, `config`,
+`logs`, `down`, and `build` do not. When volumes do not exist yet, `config`
+shows placeholder host paths for the runner until the first creation command.
 Extra Compose overrides can be added with `--file path.yml` before `--`; if an
 override replaces runner volumes, keep its Docker socket and shared data mount.
 

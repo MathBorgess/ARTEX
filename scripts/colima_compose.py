@@ -21,6 +21,11 @@ FILES = (
     ROOT / "docker-compose.colima.yml",
 )
 PROJECT = re.compile(r"[a-z0-9][a-z0-9_-]{0,47}\Z")
+CREATE_COMMANDS = {"up", "create", "run"}
+COMPOSE_GLOBAL_VALUE_OPTIONS = {
+    "--ansi", "--env-file", "--file", "-f", "--parallel", "--profile",
+    "--progress", "--project-directory", "--project-name", "-p",
+}
 
 
 class SetupError(Exception):
@@ -104,7 +109,21 @@ def checked_config(args: list[str], env: dict[str, str]) -> None:
         raise SetupError("Compose configuration is invalid; inspect it locally without sharing credential values")
 
 
-def prepare(project: str, extra_files: list[Path], host_data_migrated: bool = False) -> tuple[list[str], dict[str, str]]:
+def creates_mounts(compose_args: list[str]) -> bool:
+    """Find the Compose subcommand after its global options."""
+    index = 0
+    while index < len(compose_args):
+        arg = compose_args[index]
+        if arg in COMPOSE_GLOBAL_VALUE_OPTIONS:
+            index += 2
+        elif arg.startswith("-"):
+            index += 1
+        else:
+            return arg in CREATE_COMMANDS and "--dry-run" not in compose_args
+    return False
+
+
+def prepare(project: str, extra_files: list[Path], host_data_migrated: bool = False, create_volumes: bool = False) -> tuple[list[str], dict[str, str]]:
     if not PROJECT.fullmatch(project):
         raise SetupError("--project must be 1–48 lowercase letters, digits, hyphens or underscores, starting with a letter or digit")
     if any(not path.is_file() for path in extra_files):
@@ -116,6 +135,14 @@ def prepare(project: str, extra_files: list[Path], host_data_migrated: bool = Fa
     checked_config(args, overlay_env(project))
     names = volume_names(project)
     found = {kind: volume_info(name) for kind, name in names.items()}
+    if not create_volumes:
+        # Read-only and lifecycle commands do not need mounts to exist. Resolve
+        # real paths when available, but do not create anything for ps, logs,
+        # config, down, build, start, stop or similar commands.
+        mounts = {kind: found[kind]["Mountpoint"] for kind in names} if all(found.values()) else None
+        env = overlay_env(project, mounts)
+        checked_config(args, env)
+        return args, env
     # A named volume would hide old host-bound data, even if the volume already
     # exists but was never seeded. Require an explicit migration acknowledgement
     # whenever host-bound data is present. Never copy or move it automatically.
@@ -158,7 +185,7 @@ def main(argv: list[str]) -> int:
         parser.error("pass a Compose command after --, for example -- up -d")
     extra_files = [Path(name).resolve() for name in options.file]
     try:
-        args, env = prepare(options.project, extra_files, options.host_data_migrated)
+        args, env = prepare(options.project, extra_files, options.host_data_migrated, creates_mounts(compose_args))
     except SetupError as error:
         print(f"colima_compose: {error}", file=sys.stderr)
         return 1
