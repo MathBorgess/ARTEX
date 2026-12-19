@@ -93,6 +93,48 @@ WSL2 native filesystem. See the README section
 [Docker Desktop on Windows and macOS](README.md#docker-desktop-on-windows-and-macos) for the
 migration of an existing `keys` and `data` directory.
 
+### macOS with Colima
+
+Colima's macOS share can also reject ownership changes for the runner's
+`./data/tasks` and `./data/egress-audit` binds. Use the opt-in Colima overlay so
+ARTEX and its runner share one Docker-managed `data` volume. The runner receives
+only the **path** of the separate `keys` volume for its refused-bind check;
+it never mounts the keys. The helper reads the daemon-side volume paths and
+passes them to Compose without writing credentials. It uses the Colima context
+explicitly and never starts or stops the VM. Follow your host's Colima lifecycle
+procedure and start it manually before these commands.
+
+Choose a unique project name and use it on every command. Set `POSTGRES_PASSWORD`
+and `ARTEX_RUNNER_TOKEN` in the ignored `.env` first. The full source build may
+exceed 2 GiB of VM memory; 4 GiB passed a local build on 18 December 2026.
+
+```bash
+python3 scripts/colima_compose.py --project artex-local -- build artex artex-runner
+python3 scripts/colima_compose.py --project artex-local -- --profile build-only build artex-worker artex-egress-proxy
+python3 scripts/colima_compose.py --project artex-local -- up -d
+python3 scripts/colima_compose.py --project artex-local -- ps
+```
+
+The helper refuses to create a new named `data` or `keys` volume when the
+corresponding host directory contains files. When those volumes exist, it
+requires `--host-data-migrated` if either host directory still contains files.
+For an existing bind-mount installation, stop it, back up its data and follow the
+[named-volume migration](README.md#docker-desktop-on-windows-and-macos) with the
+**same** `-p artex-local` project before using the helper:
+
+```bash
+docker --context colima compose -p artex-local -f docker-compose.yml -f docker-compose.desktop.yml create artex
+docker --context colima compose -p artex-local -f docker-compose.yml -f docker-compose.desktop.yml cp ./keys/. artex:/app/keys
+docker --context colima compose -p artex-local -f docker-compose.yml -f docker-compose.desktop.yml cp ./data/. artex:/app/data
+```
+
+Verify the volume contents, then add `--host-data-migrated` before `--project`
+to each helper command.
+The helper never copies or deletes the old files. The named volumes are external to Compose and survive
+`down`; do not run `down -v` because that can remove the PostgreSQL volume.
+Extra Compose overrides can be added with `--file path.yml` before `--`; if an
+override replaces runner volumes, keep its Docker socket and shared data mount.
+
 ### Access from another machine
 
 The console binds `127.0.0.1` by default. To reach it from Windows when ARTEX runs in WSL, from a
