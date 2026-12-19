@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Autumn-27/artex/sandbox"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -29,6 +30,13 @@ func TestExternalCatalogFitsTwentyFiveMCPAndNativeReads(t *testing.T) {
 		}
 		return tools, nil, nil
 	}
+	w.Sandbox.RefreshScope = func(context.Context) ([]string, []string, error) {
+		return []string{"lab.invalid"}, nil, nil
+	}
+	w.Sandbox.ResolveDeny = func(context.Context) ([]sandbox.DenyRule, error) { return nil, nil }
+	w.SandboxTool = func(context.Context) actool.CoreTool {
+		return SandboxExecFixtureTool("lab.invalid", func(context.Context) bool { return true })
+	}
 	raw := f.req(200, f.token, "GET", api+f.work+"/tools?"+f.query+fmt.Sprintf("&intent_id=%d", f.intent), "")
 	var catalog struct {
 		Tools        []toolSpec `json:"tools"`
@@ -38,8 +46,8 @@ func TestExternalCatalogFitsTwentyFiveMCPAndNativeReads(t *testing.T) {
 	if err := json.Unmarshal([]byte(raw), &catalog); err != nil {
 		t.Fatal(err)
 	}
-	if len(catalog.Tools) != 3+25+len(externalNativeNames) || catalog.OmittedCount != 0 || catalog.Truncated || len(raw) <= 32<<10 {
-		t.Fatalf("25 MCP + native tools + 3 builtins not all visible: count=%d omitted=%d truncated=%v bytes=%d", len(catalog.Tools), catalog.OmittedCount, catalog.Truncated, len(raw))
+	if len(catalog.Tools) != 4+25+len(externalNativeNames) || catalog.OmittedCount != 0 || catalog.Truncated || len(raw) <= 32<<10 {
+		t.Fatalf("25 MCP + native tools + 4 builtins not all visible: count=%d omitted=%d truncated=%v bytes=%d", len(catalog.Tools), catalog.OmittedCount, catalog.Truncated, len(raw))
 	}
 	seen := make(map[string]bool, len(catalog.Tools))
 	for _, tool := range catalog.Tools {
@@ -54,6 +62,9 @@ func TestExternalCatalogFitsTwentyFiveMCPAndNativeReads(t *testing.T) {
 		if name := fmt.Sprintf("mcp__bughunter__tool_%02d", i); !seen[name] {
 			t.Fatalf("MCP tool %s was omitted", name)
 		}
+	}
+	if !seen[SandboxExec] {
+		t.Fatal("reviewed sandbox profile omitted from available catalog")
 	}
 }
 

@@ -173,7 +173,7 @@ func (p postgres) update(ctx context.Context, id int64, fn func(task, *ledger) e
 			if c == nil {
 				return errForbidden
 			}
-			if err := lockPolicyForStart(ctx, tx, id, c.Target); err != nil {
+			if err := lockPolicyForStart(ctx, tx, id, c.Target, c.Tool); err != nil {
 				return err
 			}
 		}
@@ -294,12 +294,29 @@ func recordExternalToolActivity(ctx context.Context, tx *sql.Tx, exp, nodeID int
 	return err
 }
 
-func lockPolicyForStart(ctx context.Context, tx *sql.Tx, taskID int64, target string) error {
+func lockPolicyForStart(ctx context.Context, tx *sql.Tx, taskID int64, target string, selected ...string) error {
 	if target == "" {
 		return errForbidden
 	}
-	if _, err := tx.ExecContext(ctx, `LOCK TABLE task_intercept_rules, asset_intercept_rules, task_scope_egress IN SHARE MODE`); err != nil {
+	isSandbox := len(selected) == 1 && selected[0] == SandboxExec
+	locks := `LOCK TABLE task_intercept_rules, asset_intercept_rules, task_scope_egress IN SHARE MODE`
+	if isSandbox {
+		locks = `LOCK TABLE task_intercept_rules, asset_intercept_rules, task_scope, task_scope_egress IN SHARE MODE`
+	}
+	if _, err := tx.ExecContext(ctx, locks); err != nil {
 		return err
+	}
+	if isSandbox {
+		// ScopeDomains alone cannot distinguish an exact-domain grant from a
+		// suffix rule. This first command profile requires one explicit exact
+		// allow row, even though the command itself is offline.
+		var exact bool
+		if err := tx.QueryRowContext(ctx, `SELECT count(*)=1 AND
+  COALESCE(bool_and(kind='exact_domain' AND pattern=$2),false)
+ FROM task_intercept_rules WHERE task_id=$1 AND enabled AND action='allow'`,
+			taskID, target).Scan(&exact); err != nil || !exact {
+			return errForbidden
+		}
 	}
 	// The earlier state snapshot is advisory: a grant can change before the
 	// final table lock. Re-read the exact approved root under that lock.
@@ -343,6 +360,12 @@ SELECT kind, pattern FROM asset_intercept_rules WHERE enabled`, taskID)
 }
 
 func lockBinding(ctx context.Context, tx *sql.Tx, name string) error {
+	if name == SandboxExec {
+		// The operator-owned profile switch is outside the task bearer and is
+		// reloaded by the live worker gate before dispatch. Its exact schema
+		// hash remains pinned in the durable call.
+		return nil
+	}
 	if name == HTTPGet {
 		schema, err := json.Marshal(HTTPGetSchema())
 		if err != nil {

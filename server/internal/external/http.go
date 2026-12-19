@@ -318,7 +318,8 @@ func (b *Broker) serve(w http.ResponseWriter, r *http.Request, actor, op string)
 			if idx < 0 {
 				return errForbidden
 			}
-			if validateToolInput(tools[idx].Schema, []byte(check.Arguments.Raw)) != nil {
+			if validateToolInput(tools[idx].Schema, []byte(check.Arguments.Raw)) != nil ||
+				check.Tool == SandboxExec && sandboxExecInputInvalid([]byte(check.Arguments.Raw)) {
 				return errInvalid
 			}
 			var err error

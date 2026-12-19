@@ -199,6 +199,19 @@ func (l *ledger) canCommitStart(now time.Time) bool {
 			return false
 		}
 	}
+	// The task has one mutable worker container and egress proxy. A sandbox
+	// command must not overlap another command or MCP/HTTP transport, even
+	// when those calls belong to different logical workers.
+	for i, a := range l.Calls {
+		if a.State != running {
+			continue
+		}
+		for _, b := range l.Calls[i+1:] {
+			if b.State == running && sandboxResourceConflict(a.Tool, b.Tool) {
+				return false
+			}
+		}
+	}
 	return true
 }
 
@@ -298,6 +311,23 @@ func (l *ledger) busy(workerID int64) bool {
 	return false
 }
 
+func sandboxResourceTool(name string) bool {
+	return name == SandboxExec || name == HTTPGet || strings.HasPrefix(name, "mcp__")
+}
+
+func sandboxResourceConflict(a, b string) bool {
+	return a == SandboxExec && sandboxResourceTool(b) || b == SandboxExec && sandboxResourceTool(a)
+}
+
+func (l *ledger) sandboxResourceBusy(name string) bool {
+	for _, c := range l.Calls {
+		if (c.State == pending || c.State == checking || c.State == running) && sandboxResourceConflict(name, c.Tool) {
+			return true
+		}
+	}
+	return false
+}
+
 func (l *ledger) replay(p proposal) (*call, error) {
 	for _, c := range l.Calls {
 		if c.RequestKey == p.RequestKey {
@@ -321,7 +351,7 @@ func (l *ledger) checkSubmission(t task, p proposal) (*call, error) {
 	if !l.eligible(t, i) || i.WorkerID == 0 || i.WorkerID != p.WorkerID || !p.Arguments.scoped(i.Target) {
 		return nil, errForbidden
 	}
-	if l.hasUnknown() || l.busy(p.WorkerID) || len(l.Calls) >= maxCalls {
+	if l.hasUnknown() || l.busy(p.WorkerID) || l.sandboxResourceBusy(p.Tool) || len(l.Calls) >= maxCalls {
 		return nil, errConflict
 	}
 	return nil, nil

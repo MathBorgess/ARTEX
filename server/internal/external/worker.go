@@ -43,6 +43,7 @@ func (h exactHooks) PreToolUse(ctx context.Context, name string, input []byte) (
 func (b *Broker) runWorker(ctx context.Context, id int64, c call, input []byte, live, start func(context.Context) bool) (string, string) {
 	isMCP := strings.HasPrefix(c.Tool, "mcp__")
 	isHTTP := c.Tool == HTTPGet
+	isSandbox := c.Tool == SandboxExec
 	if b.LoadWorker == nil || !isMCP && !isHTTP && len(intercept.ExtractTargets(c.Tool, input)) != 0 {
 		return "", denied
 	}
@@ -58,7 +59,7 @@ func (b *Broker) runWorker(ctx context.Context, id int64, c call, input []byte, 
 		return "", denied
 	}
 	tool := w.resolve(id, c.Target, c.Tool)
-	isNative := !isMCP && !isHTTP && tool == nil
+	isNative := !isMCP && !isHTTP && !isSandbox && tool == nil
 	var uncertain atomic.Bool
 	if isMCP {
 		var cleanup func()
@@ -76,6 +77,12 @@ func (b *Broker) runWorker(ctx context.Context, id int64, c call, input []byte, 
 			tool = uncertainTool{tool, &uncertain}
 		}
 	}
+	if isSandbox {
+		tool = w.sandboxTool(ctx)
+		if tool != nil {
+			tool = uncertainTool{tool, &uncertain}
+		}
+	}
 	if isNative {
 		var cleanup func()
 		tool, cleanup = w.nativeTool(ctx, c.IntentID, c.Tool)
@@ -83,7 +90,8 @@ func (b *Broker) runWorker(ctx context.Context, id int64, c call, input []byte, 
 			defer cleanup()
 		}
 	}
-	if tool == nil || !isMCP && !isNative && !isHTTP && !tool.IsReadOnly(input) || validateToolInput(tool.InputSchema(), input) != nil {
+	if tool == nil || !isMCP && !isNative && !isHTTP && !isSandbox && !tool.IsReadOnly(input) || validateToolInput(tool.InputSchema(), input) != nil ||
+		isSandbox && sandboxExecInputInvalid(input) {
 		return "", denied
 	}
 	if encoded, err := json.Marshal(tool.InputSchema()); err != nil || c.SchemaHash == "" || digest(string(encoded)) != c.SchemaHash {
@@ -112,6 +120,8 @@ func (b *Broker) runWorker(ctx context.Context, id int64, c call, input []byte, 
 			}
 		} else if isHTTP {
 			bound = fresh.httpTool(ctx)
+		} else if isSandbox {
+			bound = fresh.sandboxTool(ctx)
 		} else if isNative {
 			var cleanup func()
 			bound, cleanup = fresh.nativeTool(ctx, c.IntentID, name)
@@ -134,7 +144,7 @@ func (b *Broker) runWorker(ctx context.Context, id int64, c call, input []byte, 
 	// These built-in reads require the broker's human decision and must
 	// independently allow the input. No fallback approval for an unexpected Ask.
 	var approve permission.CanUseTool
-	if isMCP || isNative || isHTTP {
+	if isMCP || isNative || isHTTP || isSandbox {
 		approve = func(context.Context, string, json.RawMessage, permission.Context) permission.Decision {
 			return permission.Allowed()
 		}
