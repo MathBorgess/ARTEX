@@ -95,9 +95,9 @@ adapter process. See [the MCP adapter contract](../cmd/artex-mcp-server/README.m
    from the configured URL; an unexpected response does not establish that
    ARTEX itself produced it. `panel_http=html_served` only proves
    that HTML is served, not that the dashboard works in a browser. If the API
-   is unavailable, explain which stack components need repair and ask the
-   operator whether to activate them before changing the host. Then follow
-   the host's documented procedure and repeat preflight. If PostgreSQL is
+   is unavailable, distinguish known failures from unverified components.
+   Ask the operator before activating local services. Then follow the host's
+   documented procedure and repeat preflight. If PostgreSQL is
    unavailable, repair it before proceeding.
    An unknown state requires inspection; do not infer readiness from an HTTP
    health response. The configured panel URL is a location to open, not proof
