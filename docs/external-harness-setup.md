@@ -89,12 +89,16 @@ adapter process. See [the MCP adapter contract](../cmd/artex-mcp-server/README.m
 
 1. Call `artex_external_preflight`. It reads public `/api/health`,
    `/api/ready` and the web root without a token. It returns normalized API,
-   PostgreSQL and `panel_http` states, `panel_url`, `panel_verified=false`, an
-   installation guide and a `next_action`. `panel_http=html_served` only proves
+   PostgreSQL and `panel_http` states, `api_http_status` and
+   `ready_http_status` (null when no response was observed), `panel_url`,
+   `panel_verified=false`, repair and resume steps. A reported HTTP code is
+   from the configured URL; an unexpected response does not establish that
+   ARTEX itself produced it. `panel_http=html_served` only proves
    that HTML is served, not that the dashboard works in a browser. If the API
-   is unavailable, tell the operator which stack
-   components need to be started using the host's documented procedure, then
-   repeat preflight. If PostgreSQL is unavailable, repair it before proceeding.
+   is unavailable, explain which stack components need repair and ask the
+   operator whether to activate them before changing the host. Then follow
+   the host's documented procedure and repeat preflight. If PostgreSQL is
+   unavailable, repair it before proceeding.
    An unknown state requires inspection; do not infer readiness from an HTTP
    health response. The configured panel URL is a location to open, not proof
    that the web UI or sandbox runner works. If panel HTML is unavailable,
@@ -118,8 +122,9 @@ adapter process. See [the MCP adapter contract](../cmd/artex-mcp-server/README.m
    A second reasoning session can open a second worker on another intent.
    Each worker's calls are serial; the two workers can have separate calls in
    flight. An `unknown` effect blocks new calls for the whole task.
-5. Read `artex_external_activity` or `artex_external_visual_state` for the
-   event cursor and timeline. The latter repeats the task panel link. Poll and
+5. Read `artex_external_activity` or `artex_external_visual_state` for one
+   event page, cursor and event-to-handle diagram. This is not the exploration
+   graph or an artifact listing. The latter repeats the task panel link. Poll and
    acknowledge panel instructions from an **active** harness loop.
 
 Preflight does not probe the runner, the panel's frontend, task authorization

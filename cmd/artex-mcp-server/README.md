@@ -15,7 +15,7 @@ settings. Keep tokens out of prompts, tool arguments, command lines and logs.
 | --- | --- | --- |
 | Create and pair | `ARTEX_EXTERNAL_MODE=1`, `ARTEX_TOKEN` set to a live operator password-session bearer (without `Bearer `), `ARTEX_EXTERNAL_TOKEN` unset | External tools including `artex_external_task_create` |
 | Attach to an existing task | `ARTEX_EXTERNAL_TOKEN` set to its panel-issued bearer, other variables unset | External tools without creation |
-| [Legacy](../../docs/MCP_SERVER.md) | Mode unset or `0`, no scoped credential, optional operator `ARTEX_TOKEN` | Original tools |
+| [Legacy](../../docs/MCP_SERVER.md) | Mode unset or `0`, no scoped credential, optional operator `ARTEX_TOKEN` | Original tools; `artex_create_task` uses internal control and ARTEX's configured models |
 
 An explicitly set `ARTEX_EXTERNAL_TOKEN` takes precedence and fails startup
 if blank. With that variable unset, an `artex_ext_` credential in `ARTEX_TOKEN`
@@ -77,7 +77,7 @@ are in [external.go](external.go) and [bootstrap.go](bootstrap.go). Here `T` is
 
 | Tool suffix | Internal HTTP request |
 | --- | --- |
-| preflight | GET /api/health, /api/ready and / without credentials; normalizes API/PG/panel HTTP status and returns the configured panel URL |
+| preflight | GET /api/health, /api/ready and / without credentials; reports API/ready HTTP status codes, normalized API/PG/panel state, configured panel URL and repair/resume steps |
 | task_create (bootstrap only) | GET /api/external/capabilities, then POST /api/tasks and POST /api/tasks/{id}/external/credentials with `{}` |
 | controller_attach | POST T/controllers |
 | controller_heartbeat, controller_detach | POST T/controllers/{controller_id}/heartbeat or /detach |
@@ -91,12 +91,17 @@ are in [external.go](external.go) and [bootstrap.go](bootstrap.go). Here `T` is
 | instructions_poll, instruction_ack | GET T/instructions or POST T/instructions/{instruction_id}/ack |
 | activity, visual_state | GET T/activity |
 
-1. Call `preflight` with `{}`. It reports `api`, `postgresql`, `panel_http`,
+1. Call `preflight` with `{}`. It reports `api`, `api_http_status`,
+   `postgresql`, `ready_http_status`, `panel_http`,
    `sandbox_runner`, `panel_url`, `panel_verified`, `next_action` and
-   `operator_steps`. An offline API or unavailable PostgreSQL blocks the
+   `operator_steps`/`resume_steps`. Status fields are null when no HTTP
+   response was observed and never contain response bodies. An unexpected
+   status does not prove ARTEX itself produced the response. An offline API
+   or unavailable PostgreSQL blocks the
    attach sequence until the operator follows the host runtime policy and
    [installation guide](../../INSTALL.md#option-2-docker-compose-manual),
-   then repeats preflight. The MCP adapter cannot start those services.
+   then repeats preflight. Ask before activating stopped host services. The
+   MCP adapter cannot start those services.
    `panel_http=html_served` proves only that the web root serves HTML, not
    that the dashboard works in a browser. If panel HTML is unavailable,
    inspect the frontend before relying on its approval flow. Even with HTML
@@ -133,8 +138,9 @@ are in [external.go](external.go) and [bootstrap.go](bootstrap.go). Here `T` is
 5. Poll instructions from the active client loop, persist the cursor and
    acknowledge each instruction by ID. Poll, activity and visual state accept
    an optional nonnegative integer `cursor` and `limit` from 1 to 100.
-   Visual state derives its edges and Mermaid diagram from one event page
-   and includes the timeline, next cursor and a link to the task panel.
+   Visual state derives event-to-handle edges and a Mermaid diagram from one
+   event page and includes the timeline, next cursor and a link to the task
+   panel. It does not return the exploration graph or artifact records.
 
 Backend JSON responses are carried in MCP text content under `untrusted_data`.
 The attach receipt also has an adapter-derived `adapter.panel_url`. Treat

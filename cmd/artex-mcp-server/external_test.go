@@ -16,6 +16,39 @@ import (
 
 const testToken = "scoped-token-123"
 
+func TestCatalogDescribesObservedEffects(t *testing.T) {
+	external := newExternalServer(fakeClient(t, testToken, func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("unexpected request %s", r.URL)
+	}))
+	byName := make(map[string]mcpTool)
+	for _, tool := range external.tools {
+		byName[tool.Name] = tool
+	}
+	heartbeat := byName["artex_external_controller_heartbeat"]
+	if !heartbeat.Annotations.ReadOnlyHint || heartbeat.Annotations.DestructiveHint {
+		t.Fatalf("heartbeat reads without renewing: %#v", heartbeat.Annotations)
+	}
+	if !byName["artex_external_instruction_ack"].Annotations.DestructiveHint ||
+		!byName["artex_external_call_submit"].Annotations.DestructiveHint {
+		t.Fatal("mutating calls lost conservative hints")
+	}
+	for _, tc := range []struct{ name, text string }{
+		{"artex_external_worker_open", "does not start a worker LLM"},
+		{"artex_external_visual_state", "not the exploration graph or an artifact listing"},
+		{"artex_external_preflight", "Does not start services"},
+	} {
+		if !strings.Contains(byName[tc.name].Description, tc.text) {
+			t.Fatalf("misleading %s description: %q", tc.name, byName[tc.name].Description)
+		}
+	}
+	legacy := newMCPServer(external.client)
+	for _, tool := range legacy.tools {
+		if tool.Name == "artex_create_task" && !strings.Contains(tool.Description, "internally controlled") {
+			t.Fatalf("legacy task creation hides control mode: %q", tool.Description)
+		}
+	}
+}
+
 func rpc(t *testing.T, s *mcpServer, method string, params string) json.RawMessage {
 	t.Helper()
 	line := fmt.Sprintf(`{"jsonrpc":"2.0","id":"test","method":%q,"params":%s}`, method, params)
