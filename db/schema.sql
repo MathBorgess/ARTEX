@@ -585,6 +585,11 @@ ALTER TABLE tasks ADD COLUMN IF NOT EXISTS target_gate_opt_out BOOLEAN NOT NULL 
 -- Turbo mode, per task: its approval requests are accepted automatically and recorded as decided by
 -- turbo. false (default) = every request waits for an operator. Also added by migration 0031.
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS turbo BOOLEAN NOT NULL DEFAULT false;
+-- Keep the idempotent base schema usable by tests that seed a legacy migration
+-- checkpoint before upgrading. Migration 0042 records this new column.
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS control_mode TEXT NOT NULL DEFAULT 'internal'
+    CHECK (control_mode IN ('internal', 'external'))
+    CHECK (control_mode <> 'external' OR (target_gate AND NOT target_gate_opt_out AND NOT turbo));
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS llm_rotate BOOLEAN NOT NULL DEFAULT false;
 -- Concurrency-limit hold state; backfills old databases. true=queued due to the concurrency limit, auto-starts when a slot frees up.
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS queued BOOLEAN NOT NULL DEFAULT false;

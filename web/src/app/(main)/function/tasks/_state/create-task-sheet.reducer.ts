@@ -9,6 +9,7 @@ import { setSlice } from "@/lib/reducers/slice";
 import type {
   AssetInterceptRuleInput,
   Company,
+  ControlMode,
   CoverageProfile,
   LLMProfile,
   TaskCredentialInput,
@@ -33,6 +34,9 @@ export function appendUploads(desc: string, lines: string[]): string {
 }
 
 export type CreateTaskForm = {
+  controlMode: ControlMode;
+  target: string;
+  scope: string;
   name: string;
   categoryID: number | undefined;
   description: string;
@@ -103,6 +107,9 @@ export type CreateTaskSheetAction =
   | { type: "taskCreated" };
 
 export const initialCreateTaskForm: CreateTaskForm = {
+  controlMode: "internal",
+  target: "",
+  scope: "",
   name: "",
   categoryID: undefined,
   description: "",

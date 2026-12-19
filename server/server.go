@@ -336,6 +336,10 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 			log.Printf("[tools] seed DNSLog failed: %v", err)
 		}
 		s.seedOrchestrationTools() // seed P2 cross-task orchestration tools into the tools table (bindable per agent)
+		// Run after older finding-schema backfills: exact-contract admission must
+		// see the final stock row on the first restart of an existing database.
+		upgradeFindingToolContracts(m.pg, agent.BuiltinToolSeeds())
+		s.upgradeTaskFindingToolContract()
 		if err := s.seedFindingRetester(); err != nil {
 			log.Printf("[retester] seed: %v", err)
 		}
@@ -403,12 +407,14 @@ func (s *Server) restoreTaskRuntimes() {
 	// restore persisted paused state (so a task paused before restart stays paused).
 	for _, t := range m.LoadExisting() {
 		lifecycle := t.lifecycleSnapshot()
-		// clear stale 'running' intents from a prior crash/restart (no live worker
-		// owns them) so they re-claim instead of spinning forever in the UI.
-		if n, err := t.Store.ResetRunningIntents(); err != nil {
-			log.Printf("[engine] task %s reset leftover running intents: %v", t.ID, err)
-		} else if n > 0 {
-			log.Printf("[engine] task %s reset %d leftover running intents to open", t.ID, n)
+		// Only internal workers reclaim stale intents. An interrupted external
+		// call may already have taken effect without leaving a receipt.
+		if t.internalControl() {
+			if n, err := t.Store.ResetRunningIntents(); err != nil {
+				log.Printf("[engine] task %s reset leftover running intents: %v", t.ID, err)
+			} else if n > 0 {
+				log.Printf("[engine] task %s reset %d leftover running intents to open", t.ID, n)
+			}
 		}
 		if n, err := t.Store.FlushActivityOutbox(); err != nil {
 			log.Printf("[activity] task %s outbox: %v", t.ID, err)
@@ -877,6 +883,7 @@ func (s *Server) chatAgentRef() *agent.ChatAgent {
 // apiRoutes builds the /api/ mux with every API route and its permission.
 func (s *Server) apiRoutes() *apiMux {
 	mux := newAPIMux()
+	s.registerExternalRoutes(mux)
 	s.registerSideRoutes(mux)
 	s.registerSharedBrowserRoutes(mux)
 
@@ -1247,7 +1254,7 @@ func (s *Server) handlerFor(mux *apiMux) http.Handler {
 	// everything else is served by the embedded frontend (public — auth is
 	// enforced client-side and on the API). With the
 	// no-embed build the webui handler just 404s (run `next dev` separately).
-	securedAPI := cors(s.requireAuth(s.requirePerm(mux)))
+	securedAPI := cors(s.routeAuth(mux))
 	api := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Posture is a live security snapshot. Set no-store before auth so counts
 		// and 401/503 responses cannot be reused from a browser or proxy cache.
@@ -1360,7 +1367,7 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 	out["engine_mode"] = engineMode
 
 	out["active_task"] = map[string]any{
-		"id": t.ID, "description": t.Description, "goal": t.Goal,
+		"id": t.ID, "description": t.Description, "goal": t.Goal, "control_mode": t.ControlMode,
 		"running":       running,
 		"paused":        paused,
 		"engine_mode":   engineMode,
@@ -1996,6 +2003,8 @@ func truncateReply(s string) string {
 }
 
 type createTaskReq struct {
+	ControlMode requestControlMode `json:"control_mode,omitempty"`
+
 	Name                 string   `json:"name,omitempty"` // optional task name; omitted/empty = unnamed
 	CategoryID           *int64   `json:"category_id,omitempty"`
 	Description          string   `json:"description"`
@@ -2009,7 +2018,7 @@ type createTaskReq struct {
 	PlanHeartbeatSeconds int      `json:"plan_heartbeat_seconds"`      // planner heartbeat interval (seconds); 0/omitted = default 600 (10min); floor = default = 600, lower values are raised to 600
 	PlanQuietMode        *bool    `json:"plan_quiet_mode,omitempty"`   // planner quiet-mode switch (#86); omitted = default on; false = edge rounds always plan
 	TargetGate           *bool    `json:"target_gate,omitempty"`       // approval gate for asset targets; omitted/null defaults ON for scoped tasks (company_ids or intercept_rules) and OFF otherwise; pass false to explicitly opt out
-	Turbo                *bool    `json:"turbo,omitempty"`             // Turbo mode: approval requests of the task are accepted automatically and recorded as decided by turbo; omitted/null/true = on, false = off. It does not change target_gate, block rules or sandbox egress.
+	Turbo                *bool    `json:"turbo,omitempty"`             // Turbo mode: approval requests of the task are accepted automatically and recorded as decided by turbo; defaults on for internal tasks and must be off for external tasks. It does not change target_gate, block rules or sandbox egress.
 	SeedFirstIntent      *bool    `json:"seed_first_intent,omitempty"` // issue one seed intent at creation (content = description + goal) so a worker can start right away without waiting for the first planner round; omitted/null = default off, the standard plan-then-execute flow. Pass true explicitly to enable (for CTF tasks often solved in one work, this skips the pre-start planner round).
 	CoverageEnabled      *bool    `json:"coverage_enabled,omitempty"`  // asset coverage feature; omitted/null = default on (true). false = disables coverage calculation/display/auto-accumulated scope + hides add_task_scope/list_untested_assets. company links are unaffected.
 	TaskMode             string   `json:"task_mode,omitempty"`         // "goal" (default) or "coverage" (Active-SLAM frontier mode)
@@ -2040,6 +2049,17 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(req.LLMProfileIDs) == 0 && req.LLMProfileID != nil {
 		req.LLMProfileIDs = []int64{*req.LLMProfileID}
+	}
+	external := req.ControlMode == db.ControlModeExternal
+	if external {
+		if len(req.LLMProfileIDs) != 0 {
+			writeErr(w, 400, db.ErrExternalLLM.Error())
+			return
+		}
+		if req.SeedFirstIntent != nil && *req.SeedFirstIntent {
+			writeErr(w, 400, "seed_first_intent is unavailable under external control")
+			return
+		}
 	}
 	if err := s.validateTaskProfileIDs(req.LLMProfileIDs); err != nil {
 		writeErr(w, 400, err.Error())
@@ -2082,23 +2102,31 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid task-level intercept rules: "+err.Error())
 		return
 	}
-	if err := s.checkSandboxReady(r.Context()); err != nil {
-		writeErr(w, http.StatusServiceUnavailable, err.Error())
-		return
+	if !external {
+		if err := s.checkSandboxReady(r.Context()); err != nil {
+			writeErr(w, http.StatusServiceUnavailable, err.Error())
+			return
+		}
+	}
+	turbo := !external // Preserve the existing HTTP default only for internal tasks.
+	if req.Turbo != nil {
+		turbo = *req.Turbo
 	}
 	t, err := s.m.CreateTaskWithOptions(req.Description, req.Goal, db.TaskCreateOptions{
 		Name: strings.TrimSpace(req.Name), CategoryID: req.CategoryID,
 		SourceTaskIDs: sourceIDs, CompanyIDs: req.CompanyIDs, LLMProfileIDs: req.LLMProfileIDs,
 		TimeoutSeconds: req.TimeoutSeconds, PlanHeartbeatSeconds: req.PlanHeartbeatSeconds, PlanQuietMode: req.PlanQuietMode,
-		CoverageEnabled:     req.CoverageEnabled,
-		TaskMode:            req.TaskMode,
-		CoverageProfile:     req.CoverageProfile,
-		CoverageRiskClasses: req.CoverageRiskClasses,
-		InterceptRules:      interceptRules,
-		LLMRotate:           req.LLMRotate,
-		TargetGate:          req.TargetGate,
-		Turbo:               req.Turbo == nil || *req.Turbo,
-		TurboChangedBy:      s.approver(r), TurboClientIP: clientIP(r, s.trustedProxies),
+		CoverageEnabled:      req.CoverageEnabled,
+		ControlMode:          string(req.ControlMode),
+		CheckExternalSandbox: func() error { return s.checkExternalSandbox(r.Context()) },
+		TaskMode:             req.TaskMode,
+		CoverageProfile:      req.CoverageProfile,
+		CoverageRiskClasses:  req.CoverageRiskClasses,
+		InterceptRules:       interceptRules,
+		LLMRotate:            req.LLMRotate,
+		TargetGate:           req.TargetGate,
+		Turbo:                turbo,
+		TurboChangedBy:       s.approver(r), TurboClientIP: clientIP(r, s.trustedProxies),
 	})
 	if err != nil {
 		if errors.Is(err, db.ErrTaskCategoryInvalid) || errors.Is(err, db.ErrTaskCategoryNotFound) {
@@ -2109,7 +2137,13 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 400, "linked company not found or invalid")
 			return
 		}
-		if errors.Is(err, db.ErrTaskModeInvalid) || errors.Is(err, db.ErrCoverageProfileInvalid) {
+		if errors.Is(err, db.ErrExternalSandbox) {
+			writeErr(w, http.StatusServiceUnavailable, db.ErrExternalSandbox.Error())
+			return
+		}
+		if errors.Is(err, db.ErrTaskModeInvalid) || errors.Is(err, db.ErrCoverageProfileInvalid) ||
+			errors.Is(err, db.ErrControlModeInvalid) || errors.Is(err, db.ErrExternalScope) ||
+			errors.Is(err, db.ErrExternalPosture) || errors.Is(err, db.ErrExternalLLM) {
 			writeErr(w, 400, err.Error())
 			return
 		}
@@ -2155,6 +2189,10 @@ func (s *Server) updateTaskLLMProfiles(w http.ResponseWriter, r *http.Request) {
 	t, ok := s.m.Task(r.PathValue("id"))
 	if !ok {
 		writeErr(w, 404, "task not found")
+		return
+	}
+	if !t.internalControl() {
+		writeErr(w, http.StatusConflict, db.ErrExternalLLM.Error())
 		return
 	}
 	// Any lifecycle state (including terminal) may edit the chain: after the task ends, main-agent conversations still run on it,
@@ -5038,6 +5076,9 @@ var (
 // one it answers with the rule handler and returns mode "rule" and the reply.
 // It fails with errTaskChatDeleting or errTaskChatBusy.
 func (s *Server) startTaskChat(t *Task, turn taskChatTurn) (mode, reply string, err error) {
+	if !t.internalControl() {
+		return "", "", db.ErrExternalLLM
+	}
 	agentMessage := turn.AgentMessage
 	if agentMessage == "" {
 		agentMessage = turn.Message
@@ -5217,7 +5258,7 @@ func (s *Server) fallbackChat(t *Task, msg string) string {
 		}
 		fnd, _ := t.Store.ListAllByKind(db.KindFinding, 1000)
 		fr, _ := t.Store.Frontier(1000)
-		return fmt.Sprintf("(rule mode, no LLM configured) Current situation: assets %d, open intents %d, confirmed findings %d.\nAvailable commands: \"intent ...\" injects an intent, \"hint ...\" leaves the planner a hint.", assets, len(fr), len(fnd))
+		return fmt.Sprintf("(rule mode, no LLM configured) Current situation: assets %d, open intents %d, recorded findings %d.\nAvailable commands: \"intent ...\" injects an intent, \"hint ...\" leaves the planner a hint.", assets, len(fr), len(fnd))
 	}
 }
 

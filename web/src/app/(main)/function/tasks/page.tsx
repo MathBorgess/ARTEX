@@ -126,6 +126,7 @@ import { api } from "@/lib/api";
 import { COVERAGE_PROFILES } from "@/lib/coverage-frontier";
 import { formatBytes, formatTokens } from "@/lib/format";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
+import { MOCK } from "@/lib/mock/enabled";
 import { setVisibleInterval } from "@/lib/polling";
 import { type SortDirection, useStoredSortPreference } from "@/lib/sort-preference";
 import type {
@@ -3182,6 +3183,8 @@ function CreateTaskSheet({
 }) {
   const [state, dispatch] = React.useReducer(createTaskSheetReducer, initialCreateTaskSheetState);
   const { open, form } = state;
+  const external = form.controlMode === "external";
+  const internalField = external ? "hidden" : undefined;
   const {
     name,
     categoryID,
@@ -3250,49 +3253,62 @@ function CreateTaskSheet({
     }
   }
 
+  function createInternalTask() {
+    const timeoutSec = Math.max(0, Math.floor(Number(timeoutMin) || 0)) * 60;
+    const heartbeatSec = Math.max(10, Math.floor(Number(heartbeatMin) || 10)) * 60; // minimum 10min, matching the backend's normalization
+    return api.createTask({
+      name: name.trim(),
+      categoryId: categoryID,
+      description: description.trim(),
+      goal: goal.trim(),
+      llmProfileIds: llmProfileIDs.map(Number),
+      llmRotate,
+      sourceTaskIds: sourceTaskIDs,
+      companyIds: companyIDs,
+      timeoutSeconds: timeoutSec,
+      seedFirstIntent,
+      planHeartbeatSeconds: heartbeatSec,
+      coverageEnabled,
+      taskMode: taskMode === "coverage" ? "coverage" : undefined,
+      coverageProfile: taskMode === "coverage" ? coverageProfile : undefined,
+      targetGate: targetGateMode === "auto" ? undefined : targetGateMode === "on",
+      turbo, // always sent explicitly because the server defaults omitted turbo to true
+      interceptRules: interceptRules.map((r) => ({ ...r, pattern: r.pattern.trim() })).filter((r) => r.pattern !== ""),
+      credentials: credentials
+        .map((c) => ({
+          domain: c.domain.trim(),
+          username: c.username.trim(),
+          password: c.password,
+          note: c.note?.trim() ?? "",
+        }))
+        .filter((c) => c.domain !== "" && c.username !== ""),
+    });
+  }
+
   async function createTask() {
-    if (!description.trim() || !goal.trim()) {
+    if (!external && (!description.trim() || !goal.trim())) {
       toast.error(t("Please fill in the description and goal"));
       return;
     }
-    if (sourceTaskIDs.length > MAX_SOURCE_TASKS) {
+    if (!external && sourceTaskIDs.length > MAX_SOURCE_TASKS) {
       toast.error(t("Link up to {count} source tasks", { count: MAX_SOURCE_TASKS }));
       return;
     }
     dispatch({ type: "request/started", key: "create" });
     try {
-      const timeoutSec = Math.max(0, Math.floor(Number(timeoutMin) || 0)) * 60;
-      const heartbeatSec = Math.max(10, Math.floor(Number(heartbeatMin) || 10)) * 60; // minimum 10min, matching the backend's normalization
-      await api.createTask({
-        name: name.trim(),
-        categoryId: categoryID,
-        description: description.trim(),
-        goal: goal.trim(),
-        llmProfileIds: llmProfileIDs.map(Number),
-        llmRotate,
-        sourceTaskIds: sourceTaskIDs,
-        companyIds: companyIDs,
-        timeoutSeconds: timeoutSec,
-        seedFirstIntent,
-        planHeartbeatSeconds: heartbeatSec,
-        coverageEnabled,
-        taskMode: taskMode === "coverage" ? "coverage" : undefined,
-        coverageProfile: taskMode === "coverage" ? coverageProfile : undefined,
-        targetGate: targetGateMode === "auto" ? undefined : targetGateMode === "on",
-        turbo, // always sent explicitly because the server defaults omitted turbo to true
-        interceptRules: interceptRules
-          .map((r) => ({ ...r, pattern: r.pattern.trim() }))
-          .filter((r) => r.pattern !== ""),
-        credentials: credentials
-          .map((c) => ({
-            domain: c.domain.trim(),
-            username: c.username.trim(),
-            password: c.password,
-            note: c.note?.trim() ?? "",
-          }))
-          .filter((c) => c.domain !== "" && c.username !== ""),
-      });
-      toast.success(t("Task created"));
+      if (external) {
+        const created = await api.createExternalTask(form);
+        toast.success(t("Task created"), {
+          action: (
+            <Link className="ml-auto underline" href={`/function/tasks/detail?id=${encodeURIComponent(created.id)}`}>
+              {t("Sessions")} #{created.id}
+            </Link>
+          ),
+        });
+      } else {
+        await createInternalTask();
+        toast.success(t("Task created"));
+      }
       dispatch({ type: "taskCreated" });
       draftIdRef.current = "";
       onCreated();
@@ -3326,29 +3342,60 @@ function CreateTaskSheet({
 
         <div className="flex-1 overflow-y-auto p-6">
           <div className="grid gap-5">
-            <TaskTemplateControls
-              drafts={templateDrafts}
-              description={description}
-              goal={goal}
-              categoryID={categoryID}
-              interceptRules={interceptRules}
-              selectedTemplateID={selectedTemplateID}
-              onSelectedTemplateIDChange={(id) =>
-                dispatch({ type: "formFieldChanged", patch: { selectedTemplateID: id } })
-              }
-              onApply={(template) => {
-                dispatch({
-                  type: "templateApplied",
-                  template: {
-                    description: template.description,
-                    goal: template.goal,
-                    categoryID: template.category_id ?? undefined,
-                    interceptRules: template.intercept_rules ?? [],
-                  },
-                });
-              }}
-              portalContainer={sheetContentRef}
-            />
+            <div className="grid gap-2">
+              <Label htmlFor="control-mode">{t("Control mode")}</Label>
+              <NativeSelect
+                id="control-mode"
+                value={form.controlMode}
+                disabled={creating || uploading}
+                onChange={(e) =>
+                  dispatch({
+                    type: "formFieldChanged",
+                    patch: { controlMode: e.target.value === "external" ? "external" : "internal" },
+                  })
+                }
+              >
+                <NativeSelectOption value="internal">{t("Internal")}</NativeSelectOption>
+                <NativeSelectOption value="external">{t("External harness")}</NativeSelectOption>
+              </NativeSelect>
+              {external && (
+                <div className="rounded-lg border bg-muted/40 p-3 text-sm">
+                  <p>
+                    {t("Target gate on. Turbo off. Sandbox and egress checks required. No internal planner or model.")}
+                  </p>
+                  <p className="mt-1 text-muted-foreground">
+                    {MOCK
+                      ? t("Simulation only. No execution.")
+                      : t("Open Sessions with a password login to issue a task token.")}
+                  </p>
+                </div>
+              )}
+            </div>
+            {!external && (
+              <TaskTemplateControls
+                drafts={templateDrafts}
+                description={description}
+                goal={goal}
+                categoryID={categoryID}
+                interceptRules={interceptRules}
+                selectedTemplateID={selectedTemplateID}
+                onSelectedTemplateIDChange={(id) =>
+                  dispatch({ type: "formFieldChanged", patch: { selectedTemplateID: id } })
+                }
+                onApply={(template) => {
+                  dispatch({
+                    type: "templateApplied",
+                    template: {
+                      description: template.description,
+                      goal: template.goal,
+                      categoryID: template.category_id ?? undefined,
+                      interceptRules: template.intercept_rules ?? [],
+                    },
+                  });
+                }}
+                portalContainer={sheetContentRef}
+              />
+            )}
             <div className="grid gap-2">
               <Label htmlFor="name">{t("Name (optional)")}</Label>
               <Input
@@ -3358,7 +3405,7 @@ function CreateTaskSheet({
                 onChange={(e) => dispatch({ type: "formFieldChanged", patch: { name: e.target.value } })}
               />
             </div>
-            <Field>
+            <Field className={internalField}>
               <FieldLabel htmlFor="task-category">{t("Task category")}</FieldLabel>
               <CategoryPicker
                 categories={categories}
@@ -3373,7 +3420,31 @@ function CreateTaskSheet({
                 )}
               </FieldDescription>
             </Field>
-            <div className="grid gap-2">
+            {external && (
+              <div className="grid gap-2">
+                <Label htmlFor="external-target">{t("Target")}</Label>
+                <Input
+                  id="external-target"
+                  placeholder="lab.invalid"
+                  required
+                  value={form.target}
+                  onChange={(e) => dispatch({ type: "formFieldChanged", patch: { target: e.target.value } })}
+                />
+                <Label htmlFor="external-scope">{t("Authorized scope")}</Label>
+                <Textarea
+                  id="external-scope"
+                  aria-describedby="external-scope-help"
+                  placeholder="lab.invalid"
+                  required
+                  value={form.scope}
+                  onChange={(e) => dispatch({ type: "formFieldChanged", patch: { scope: e.target.value } })}
+                />
+                <p id="external-scope-help" className="text-xs text-muted-foreground">
+                  {t("Enter one exact domain or IP per line, including the target (up to 128).")}
+                </p>
+              </div>
+            )}
+            <div className={external ? "hidden" : "grid gap-2"}>
               <Label htmlFor="description">{t("Description")}</Label>
               <Textarea
                 id="description"
@@ -3420,14 +3491,18 @@ function CreateTaskSheet({
               <Textarea
                 id="goal"
                 className="min-h-32"
-                placeholder={t(
-                  "Target and desired result, e.g. find and document unauthorized access to user records on app.example.com",
-                )}
+                placeholder={
+                  external
+                    ? t("Name the target and success criteria in at least 80 characters.")
+                    : t(
+                        "Target and desired result, e.g. find and document unauthorized access to user records on app.example.com",
+                      )
+                }
                 value={goal}
                 onChange={(e) => dispatch({ type: "formFieldChanged", patch: { goal: e.target.value } })}
               />
             </div>
-            <Field>
+            <Field className={internalField}>
               <FieldLabel htmlFor="source-tasks">{t("Linked tasks")}</FieldLabel>
               <SourceTaskPicker
                 tasks={tasks}
@@ -3442,7 +3517,7 @@ function CreateTaskSheet({
                 )}
               </FieldDescription>
             </Field>
-            <Field>
+            <Field className={internalField}>
               <FieldLabel htmlFor="task-companies">{t("Linked company asset scope")}</FieldLabel>
               <CompanyPicker
                 companies={companies}
@@ -3456,7 +3531,7 @@ function CreateTaskSheet({
                 )}
               </FieldDescription>
             </Field>
-            <Field>
+            <Field className={internalField}>
               <FieldLabel htmlFor="task-intercept-rules">
                 {t("Task-level asset intercept / allow rules (optional)")}
               </FieldLabel>
@@ -3470,7 +3545,7 @@ function CreateTaskSheet({
                 )}
               </FieldDescription>
             </Field>
-            <Field>
+            <Field className={internalField}>
               <FieldLabel htmlFor="llm-profiles">{t("LLM config chain")}</FieldLabel>
               <TaskLLMProfileChain
                 profiles={profiles}
@@ -3487,7 +3562,7 @@ function CreateTaskSheet({
                 )}
               </FieldDescription>
             </Field>
-            <Field>
+            <Field className={internalField}>
               <FieldLabel htmlFor="task-credentials">{t("Test accounts (optional)")}</FieldLabel>
               <div className="grid gap-2">
                 {credentials.map((c, i) => (
@@ -3556,12 +3631,12 @@ function CreateTaskSheet({
               <CollapsibleTrigger className="group flex w-full items-center gap-2 border-t pt-4 font-medium text-sm">
                 <ChevronRightIcon className="size-4 text-muted-foreground transition-transform group-data-[state=open]:rotate-90" />
                 {t("Advanced settings")}
-                <span className="ml-auto font-normal text-muted-foreground text-xs">
+                <span className={external ? "hidden" : "ml-auto font-normal text-muted-foreground text-xs"}>
                   {t("Timeout · Heartbeat · First intent · Coverage · Target gate")}
                 </span>
               </CollapsibleTrigger>
               <CollapsibleContent className="grid gap-5 pt-5">
-                <div className="grid gap-2">
+                <div className={external ? "hidden" : "grid gap-2"}>
                   <Label htmlFor="timeout-min">{t("Task timeout (minutes, optional)")}</Label>
                   <Input
                     id="timeout-min"
@@ -3578,7 +3653,7 @@ function CreateTaskSheet({
                     )}
                   </p>
                 </div>
-                <div className="grid gap-2">
+                <div className={external ? "hidden" : "grid gap-2"}>
                   <Label htmlFor="heartbeat-min">{t("planner heartbeat (minutes)")}</Label>
                   <Input
                     id="heartbeat-min"
@@ -3595,7 +3670,7 @@ function CreateTaskSheet({
                     )}
                   </p>
                 </div>
-                <div className="grid gap-2">
+                <div className={external ? "hidden" : "grid gap-2"}>
                   <label htmlFor="seed-first-intent" className="flex items-center gap-2 text-sm">
                     <Checkbox
                       id="seed-first-intent"
@@ -3635,12 +3710,14 @@ function CreateTaskSheet({
                       dispatch({ type: "formFieldChanged", patch: { taskMode: e.target.value as TaskMode } })
                     }
                   >
-                    <NativeSelectOption value="goal">{t("Goal (stop once goals are proven)")}</NativeSelectOption>
+                    <NativeSelectOption value="goal">
+                      {external ? t("Goal") : t("Goal (stop once goals are proven)")}
+                    </NativeSelectOption>
                     <NativeSelectOption value="coverage">
-                      {t("Coverage (exhaust surface x risk frontier)")}
+                      {external ? t("Asset coverage") : t("Coverage (exhaust surface x risk frontier)")}
                     </NativeSelectOption>
                   </NativeSelect>
-                  <p className="text-muted-foreground text-xs">
+                  <p className={external ? "hidden" : "text-muted-foreground text-xs"}>
                     {t(
                       "Goal mode finishes as soon as all goals are proven. Coverage mode builds a surface x risk frontier and keeps planning until every cell is verified, vulnerable, out of scope, or waived.",
                     )}
@@ -3672,7 +3749,7 @@ function CreateTaskSheet({
                     </p>
                   </div>
                 )}
-                <div className="grid gap-2">
+                <div className={external ? "hidden" : "grid gap-2"}>
                   <Label htmlFor="target-gate-mode">{t("Network target gate")}</Label>
                   <NativeSelect
                     id="target-gate-mode"
@@ -3703,7 +3780,7 @@ function CreateTaskSheet({
                       </p>
                     )}
                 </div>
-                <div className="grid gap-2">
+                <div className={external ? "hidden" : "grid gap-2"}>
                   <div className="flex items-center gap-2">
                     <Switch
                       id="task-turbo"
@@ -3730,7 +3807,7 @@ function CreateTaskSheet({
           </SheetClose>
           <Button onClick={createTask} disabled={creating || uploading}>
             {creating && <Spinner data-icon="inline-start" />}
-            {creating ? t("Creating") : t("Create")}
+            {creating ? t("Creating") : external && MOCK ? t("Create simulation") : t("Create")}
           </Button>
         </SheetFooter>
       </SheetContent>

@@ -414,7 +414,7 @@ func (e *Engine) settleTaskMarked(ctx context.Context, t *Task, budget bool) {
 // task-timeout planner words (final goal judgment; no new intents). Waits for the
 // LLM to be ready (bounded by ctx) so a completable task isn't mis-judged timeout.
 func (e *Engine) runFinalPlannerRound(ctx context.Context, t *Task, budget bool, ledger *agent.BudgetLedger) (met bool) {
-	if e.IsDeleting(t.ID) {
+	if !t.internalControl() || e.IsDeleting(t.ID) {
 		return false
 	}
 	planner, _ := e.snapshotFor(t)

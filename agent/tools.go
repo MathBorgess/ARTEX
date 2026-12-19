@@ -1229,6 +1229,9 @@ func compactFinding(n *db.Node) map[string]any {
 	var p map[string]any
 	_ = json.Unmarshal(n.Payload, &p)
 	m := map[string]any{"id": n.ID, "state": n.State, "summary": p["summary"]}
+	// Older graph nodes may have no findings row or mirrored triage status.
+	// Unknown is safer than inferring a verdict from the legacy node state.
+	m["triage_status_known"] = false
 	if n.Inherited {
 		inheritedMap(m, n.SourceTaskID)
 	}
@@ -1238,8 +1241,9 @@ func compactFinding(n *db.Node) map[string]any {
 	if sv, ok := p["severity"]; ok && sv != nil && sv != "" {
 		m["severity"] = sv
 	}
-	if st, ok := p["status"]; ok && st != nil && st != "" {
+	if st, ok := p["status"].(string); ok && db.ValidFindingStatus(st) {
 		m["status"] = st
+		m["triage_status_known"] = true
 	}
 	return m
 }
@@ -1269,7 +1273,7 @@ func countActionableFindings(nodes []*db.Node) int {
 }
 
 func (t *ToolSet) listFindings() actool.CoreTool {
-	return t.readExpTool("list_findings", "List the [confirmed findings] of this task and directly related tasks (compact: id+task_id+intent_id+vulnclass+severity+summary+state+status). Related-task entries carry source_task_id/inherited=true and are read-only. Only findings here; for ordinary exploration facts use list_facts, for details node_detail(id).",
+	return t.readExpTool("list_findings", "List all reported finding records of this task and directly related tasks, including pending, false_positive, duplicate and ignored triage statuses (compact: id+task_id+intent_id+vulnclass+severity+summary+state+status+triage_status_known). A missing status means triage is unknown; legacy node state=confirmed records the agent's report, not independent verification. Inspect each status and node_detail(id) evidence before making a claim. Related-task entries carry source_task_id/inherited=true and are read-only. For ordinary exploration facts use list_facts.",
 		obj(map[string]any{}),
 		func(context.Context, json.RawMessage) (actool.Result, error) {
 			f, _ := t.ts.ListByKindWithSources(db.KindFinding, 500)
@@ -1899,17 +1903,17 @@ func (t *ToolSet) goalMet() actool.CoreTool {
 // --- worker write tools ---
 
 func (t *ToolSet) addFinding() actool.CoreTool {
-	return writeRawTool("report_finding", "Record a confirmed finding, with evidence providing verifiable proof such as command output and logs. In a task context, pass the current intent_id. The returned finding_id is the standalone finding record ID; finding_node_id is the exploration node ID (the first line keeps that node number). A finding without bound traffic stays recorded and visible, but cannot close a goal via prove_goal until verified traffic matching its asset host is bound (for non-HTTP goals, prove with an observed tool_output fact tied to a recorded tool_result or an operator_input fact backed by a recorded operator message).", obj(map[string]any{
+	return writeRawTool("report_finding", "Register an agent-reported finding only after reproduction, with nonempty evidence text describing verifiable proof such as command output and logs. ARTEX checks that evidence is supplied, but recording does not independently verify the vulnerability. In a task context, pass the current intent_id. The returned finding_id is the standalone finding record ID; finding_node_id is the exploration node ID (the first line keeps that node number). A finding without bound traffic stays recorded and visible, but cannot close a goal via prove_goal until verified traffic matching its asset host is bound (for non-HTTP goals, prove with an observed tool_output fact tied to a recorded tool_result or an operator_input fact backed by a recorded operator message).", obj(map[string]any{
 		"vulnclass": str("vulnerability class"), "name": str("concise vulnerability name/title"), "severity": str("critical|high|medium|low"), "summary": str("finding summary"),
 		"intent_id": idp("the current task's intent id"), "asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "affected asset ids"},
-		"evidence":         str("evidence/PoC text"),
+		"evidence":         map[string]any{"type": "string", "minLength": 1, "description": "required nonempty evidence/PoC text; a claim in this field is not independently verified by ARTEX"},
 		"evidence_hint_id": idp("optional: the hint node ID in this task corresponding to this finding; automatically carries its structured traffic_refs; cannot reference an inherited hint or another finding's hint"),
 		"traffic_refs": map[string]any{"type": "array", "description": "optional; for HTTP/HTTPS findings, first search and verify entry by entry that the requests/responses actually support the finding's conclusion, then fill in real IDs in reproduction order. For TCP and other non-HTTP findings, or when nothing was captured or no exact record is found, omit or pass [] — it does not block reporting; explain why in evidence and provide other verifiable evidence. Don't guess IDs, infer association by domain/time, or re-probe just to pad the packet count. Roles: baseline = normal control / proof = vulnerability proof / verification = supplementary verification / supporting = auxiliary evidence.",
 			"items": obj(map[string]any{"traffic_id": str("a real traffic ID returned by traffic_search"), "role": map[string]any{"type": "string", "enum": []string{"baseline", "proof", "verification", "supporting"}}, "note": str("how this traffic supports the finding's conclusion")}, "traffic_id")},
 		"counterevidence":      str("optional: what you tested that did not work (variants, paths, or bypasses that were blocked or came back negative). Fill it when your confidence is not high; omitting it never blocks reporting."),
 		"confidence_rationale": str("optional: why the conclusion holds (which observation rules out the benign explanation). Fill it when your confidence is not high; omitting it never blocks reporting."),
 		"force_register":       map[string]any{"type": "boolean", "description": "optional: register even though the advisory duplicate check would suppress this finding. Use it only after a suppression when the new evidence is in fact a distinct defect (different endpoint, parameter or root cause); the suppression answer says so and names the finding it matched."},
-	}, "vulnclass", "name", "severity", "summary"), func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+	}, "vulnclass", "name", "severity", "summary", "evidence"), func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 		var a struct {
 			VulnClass, Name, Title, Severity, Summary, Evidence string
 			Counterevidence                                     string            `json:"counterevidence"`
@@ -1922,6 +1926,12 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		}
 		if err := json.Unmarshal(in, &a); err != nil {
 			return actool.Errorf(err.Error()), nil
+		}
+		// RawInput preserves legacy name/title aliases, so the published schema
+		// alone cannot enforce a required field. Refuse before dedup, storage or
+		// notifications; traffic refs do not substitute for a written explanation.
+		if strings.TrimSpace(a.Evidence) == "" {
+			return actool.Errorf("report_finding refused: nonempty evidence is required; record an unverified observation with record_fact instead"), nil
 		}
 		if strings.TrimSpace(a.Name) == "" {
 			a.Name = a.Title

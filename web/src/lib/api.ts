@@ -8,6 +8,7 @@ import { t } from "@/i18n";
 import { ApiError, apiFetch, errorMessage, getToken } from "@/lib/api-fetch";
 import { clearSession } from "@/lib/auth";
 import type { ChatMention } from "@/lib/chat-mentions";
+import { companyScopeRuleError } from "@/lib/company-scope";
 import { MOCK } from "@/lib/mock/enabled";
 import { mockHandle } from "@/lib/mock/handler";
 import { SSEStream } from "@/lib/sse";
@@ -44,6 +45,10 @@ import type {
   EvidenceBodyPreview,
   ExplorationNodePage,
   ExplorationNodeQuery,
+  ExternalCall,
+  ExternalEvent,
+  ExternalHarness,
+  ExternalInstruction,
   Finding,
   FindingAssetTree,
   FindingDeepenResponse,
@@ -112,6 +117,7 @@ import type {
   TaskEgressGrant,
   TaskGoal,
   TaskLLMResolutions,
+  TaskMode,
   TaskNode,
   TaskScopeRow,
   TaskTemplate,
@@ -383,6 +389,32 @@ export type TaskJepaView = {
   surprises: TaskJepaSurprise[];
 };
 
+export const EXTERNAL_ACTIVITY_LIMIT = 100;
+
+function externalPath(id: string) {
+  return `/tasks/${encodeURIComponent(id)}/external`;
+}
+
+// Never infer authority from the target, goal or hidden internal task fields.
+function externalAllowRules(target: string, scope: string) {
+  const patterns = new Set(
+    scope
+      .toLowerCase()
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean),
+  );
+  const invalid = t("Enter one exact domain or IP per line, including the target (up to 128).");
+  if (!patterns.has(target) || patterns.size > 128) throw new Error(invalid);
+  return Array.from(patterns, (pattern) => {
+    const ip = !companyScopeRuleError({ kind: "ip", value: pattern });
+    if (!ip && (!/^[a-z0-9.-]+$/.test(pattern) || companyScopeRuleError({ kind: "domain", value: pattern }))) {
+      throw new Error(invalid);
+    }
+    return { enabled: true, action: "allow", kind: ip ? "exact_ip" : "exact_domain", pattern };
+  });
+}
+
 export const api = {
   previewLLMPolicy: (input: LLMPolicyInput) => post<LLMCachePolicy>("/llm/policy", input),
   // Backend application version (injected via ldflags at release, default "dev").
@@ -426,6 +458,62 @@ export const api = {
       tasks: arr(r.tasks),
       active: r.active ?? "",
     })),
+  createExternalTask: async (input: {
+    name: string;
+    target: string;
+    scope: string;
+    goal: string;
+    taskMode: TaskMode;
+    coverageEnabled: boolean;
+    coverageProfile: CoverageProfile;
+  }) => {
+    const target = input.target.trim().toLowerCase();
+    if (!target || !input.scope.trim() || !input.goal.trim()) {
+      throw new Error(t("Enter a target, authorized scope and goal."));
+    }
+    const rules = externalAllowRules(target, input.scope);
+    // Older ARTEX servers ignore control_mode and would start an internal
+    // model loop. Confirm the broker protocol before any task mutation.
+    const capability = await get<{ control_mode?: string; broker_protocol?: number }>("/external/capabilities");
+    if (capability.control_mode !== "external" || capability.broker_protocol !== 1) {
+      throw new Error("External task creation requires a compatible ARTEX server.");
+    }
+    return post<Task>("/tasks", {
+      control_mode: "external",
+      name: input.name.trim(),
+      description: target,
+      intercept_rules: rules,
+      goal: input.goal.trim(),
+      task_mode: input.taskMode,
+      coverage_enabled: input.coverageEnabled,
+      coverage_profile: input.taskMode === "coverage" ? input.coverageProfile : undefined,
+      target_gate: true,
+      turbo: false,
+      seed_first_intent: false,
+    });
+  },
+  externalState: (id: string, signal?: AbortSignal) =>
+    http<ExternalHarness>(`${externalPath(id)}/state`, { signal, cache: "no-store" }),
+  externalActivity: (id: string, cursor = 0, signal?: AbortSignal) =>
+    http<{ events: ExternalEvent[] | null; next_cursor: number }>(
+      `${externalPath(id)}/activity?cursor=${cursor}&limit=${EXTERNAL_ACTIVITY_LIMIT}`,
+      { signal, cache: "no-store" },
+    ),
+  issueExternalCredential: (id: string) =>
+    http<{ token: string; expires_at: string }>(`${externalPath(id)}/credentials`, {
+      method: "POST",
+      body: "{}",
+      cache: "no-store",
+    }),
+  revokeExternalCredential: (id: string) => del<{ revoked: boolean }>(`${externalPath(id)}/credentials`),
+  decideExternalCall: (id: string, callId: number, decision: "approve" | "deny") =>
+    post<ExternalCall>(`${externalPath(id)}/calls/${callId}/decision`, { decision }),
+  queueExternalInstruction: async (id: string, text: string) => {
+    const value = text.trim();
+    if (!value || /artex_ext_/i.test(value) || new TextEncoder().encode(value).length > 1024)
+      throw new Error(t("Use 1–1024 bytes of synthetic text. Never include secrets."));
+    return post<ExternalInstruction>(`${externalPath(id)}/instructions`, { text: value });
+  },
   task: (id: string) => get<Task>(`/tasks/${encodeURIComponent(id)}`),
   createTask: (input: {
     name?: string;

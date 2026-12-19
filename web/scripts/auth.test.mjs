@@ -52,6 +52,7 @@ const transpile = (file) =>
   }).outputText;
 const sources = {
   "@/lib/auth": output,
+  "@/lib/company-scope": transpile("../src/lib/company-scope.ts"),
   "@/lib/api-fetch": transpile("../src/lib/api-fetch.ts"),
   "@/lib/api": transpile("../src/lib/api.ts"),
 };
@@ -227,9 +228,35 @@ test("clearToken expires the cookie with the attributes setToken writes", () => 
   }
 });
 
+test("external credentials are returned once without replacing the operator session or entering URLs", async () => {
+  const token = "artex_ext_fixture";
+  const b = browser((_, init) => ({
+    status: 200,
+    body: JSON.stringify(init.method === "POST" ? { token, expires_at: "2030-01-01T00:00:00Z" } : { revoked: true }),
+  }));
+  assert.equal((await b.api.issueExternalCredential("17")).token, token);
+  assert.equal((await b.api.revokeExternalCredential("17")).revoked, true);
+  assert.deepEqual([...b.storage], [["artex_token", "synthetic-session"]]);
+  assert.equal(b.window.location.href, "/tasks");
+  assert.equal(b.document.cookie, "artex_token=1");
+  assert.equal(b.requests.length, 2);
+  for (const { url, init } of b.requests) {
+    assert.equal(url, "/api/tasks/17/external/credentials");
+    assert.equal(init.headers.Authorization, "Bearer synthetic-session");
+    assert.equal(init.redirect, "error");
+    assert.ok(!JSON.stringify(init).includes(token));
+  }
+  assert.equal(b.requests[0].init.cache, "no-store");
+  assert.equal(b.requests[0].init.method, "POST");
+  assert.equal(b.requests[0].init.body, "{}");
+  assert.equal(b.requests[1].init.method, "DELETE");
+  assert.equal(b.requests[1].init.body, undefined);
+});
+
 // http() and every API call that used to call fetch itself.
 const callers = {
   "http()": (b) => b.http("/tasks"),
+  issueExternalCredential: (b) => b.api.issueExternalCredential("17"),
   workspaceUpload: (b) => b.api.workspaceUpload("dir", []),
   workspaceDownload: (b) => b.api.workspaceDownload("a.txt"),
   exportFindings: (b) => b.api.exportFindings({ format: "csv", scope: "all" }),

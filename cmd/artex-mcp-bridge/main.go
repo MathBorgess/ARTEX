@@ -98,6 +98,15 @@ func serve(name, encoded string) error {
 	if err := decode(encoded, &profile); err != nil {
 		return err
 	}
+	// This reserved profile runs ARTEX's task-scoped BugHunter adapter in the
+	// bridge itself. The adapter needs the authoritative scope on each runner
+	// request, which a separate stdio MCP child would not receive.
+	if name == bugHunterServerName {
+		if profile.Command != sandbox.MCPBridge || len(profile.Args) != 1 || profile.Args[0] != bugHunterProfileArg {
+			return errors.New("invalid built-in BugHunter profile")
+		}
+		return serveBugHunter("/workspace")
+	}
 	ctx := context.Background()
 	initCtx, initCancel := context.WithTimeout(ctx, 90*time.Second)
 	client, err := mcp.NewStdioClient(initCtx, name, profile.Command, profile.Env, profile.Args...)

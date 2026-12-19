@@ -6,7 +6,87 @@ export type EngineMode = "exploring" | "paused" | "stalled" | "idle";
 export type TaskMode = "goal" | "coverage";
 export type CoverageProfile = "web_api" | "auth_access" | "recon_surface" | "android_apk";
 
+export type ControlMode = "internal" | "external";
+
+export interface ExternalInstruction {
+  instruction_id: number;
+  cursor: number;
+  text: string;
+  acked: boolean;
+}
+
+export interface ExternalCall {
+  call_id: number;
+  controller_id: number;
+  intent_id: number;
+  worker_id: number;
+  request_key: string;
+  tool: string;
+  arguments?: { message: string };
+  status: string;
+  expires_at: string;
+  decision?: string;
+  operator?: string;
+  result?: { message: string; untrusted: boolean; sha256: string };
+  evidence_id?: string;
+}
+
+export interface ExternalEvent {
+  cursor: number;
+  kind: string;
+  at: string;
+  operator?: string;
+  controller_id?: number;
+  session_id?: string;
+  reported_model?: string;
+  worker_id?: number;
+  intent_id?: number;
+  call_id?: number;
+  tool?: string;
+  evidence_id?: string;
+  instruction_id?: number;
+}
+
+// Operator /external/state. Go encodes empty ledger slices as null.
+export interface ExternalHarness {
+  controller_id?: number;
+  lease_epoch?: number;
+  lease_valid?: boolean;
+  expires_at?: string;
+  active?: boolean;
+  controller?: {
+    harness?: string;
+    version?: string;
+    session_id?: string;
+    model?: string;
+    model_source?: string;
+    connected?: boolean;
+    loop_active?: boolean;
+  };
+  scope?: string[] | null;
+  worker_limit?: number;
+  calls_remaining?: number;
+  call_limit?: number;
+  intents?:
+    | {
+        intent_id: number;
+        controller_id: number;
+        purpose: string;
+        target: string;
+        source_id?: number;
+        worker_id?: number;
+        session_id?: string;
+        model?: string;
+        closed: boolean;
+      }[]
+    | null;
+  calls?: ExternalCall[] | null;
+  instructions?: ExternalInstruction[] | null;
+}
+
 export interface Task {
+  control_mode?: ControlMode;
+  sandbox_required?: boolean;
   id: string;
   name?: string; // optional task name; empty/absent = untitled, display falls back to the description
   category_id?: number;

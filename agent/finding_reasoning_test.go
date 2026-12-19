@@ -19,6 +19,9 @@ func TestReportFindingSchemaReasoningFieldsOptional(t *testing.T) {
 	if !slices.Contains(required, "vulnclass") {
 		t.Fatalf("unexpected required list shape: %#v", schema["required"])
 	}
+	if !slices.Contains(required, "evidence") {
+		t.Fatalf("report_finding must advertise required evidence: %#v", schema["required"])
+	}
 	for _, name := range []string{"counterevidence", "confidence_rationale"} {
 		p, ok := props[name].(map[string]any)
 		if !ok {
@@ -33,6 +36,38 @@ func TestReportFindingSchemaReasoningFieldsOptional(t *testing.T) {
 		if slices.Contains(required, name) {
 			t.Fatalf("%s must not be required: %v", name, required)
 		}
+	}
+}
+
+func TestReportFindingRejectsMissingOrBlankEvidenceBeforeRecording(t *testing.T) {
+	for _, body := range []string{
+		`{"vulnclass":"sqli","name":"SQL injection","severity":"high","summary":"database response"}`,
+		`{"vulnclass":"sqli","name":"SQL injection","severity":"high","summary":"database response","evidence":""}`,
+		`{"vulnclass":"sqli","name":"SQL injection","severity":"high","summary":"database response","evidence":" \n\t "}`,
+	} {
+		rec := &capturingInputRecorder{}
+		ts := NewToolSet(&db.ExplorationStore{}, "worker-1")
+		ts.SetFindingRecorder(rec)
+		res, err := ts.addFinding().Call(t.Context(), json.RawMessage(body), nil)
+		if err != nil || !res.IsError || !strings.Contains(res.Flatten(), "evidence") {
+			t.Fatalf("empty evidence not refused: err=%v result=%s", err, res.Flatten())
+		}
+		if rec.calls != 0 {
+			t.Fatalf("finding recorder called despite missing evidence: %+v", rec.got)
+		}
+	}
+}
+
+func TestReportFindingAcceptsNonHTTPEvidenceWithoutTraffic(t *testing.T) {
+	rec := &capturingInputRecorder{}
+	ts := NewToolSet(&db.ExplorationStore{}, "worker-1")
+	ts.SetFindingRecorder(rec)
+	res, err := ts.addFinding().Call(t.Context(), json.RawMessage(`{"vulnclass":"dns_misconfiguration","name":"AXFR","severity":"medium","summary":"zone transfer disclosed records","evidence":"dig AXFR returned internal A record","force_register":true}`), nil)
+	if err != nil || res.IsError {
+		t.Fatalf("non-HTTP evidence rejected: err=%v result=%s", err, res.Flatten())
+	}
+	if rec.got.Evidence != "dig AXFR returned internal A record" {
+		t.Fatalf("evidence lost: %+v", rec.got)
 	}
 }
 
@@ -74,11 +109,13 @@ func TestReportFindingStoresReasoningFields(t *testing.T) {
 }
 
 type capturingInputRecorder struct {
-	got db.RecordFindingInput
+	got   db.RecordFindingInput
+	calls int
 }
 
 func (r *capturingInputRecorder) Record(_ context.Context, in db.RecordFindingInput, _ []db.TrafficRef) (*db.RecordedFinding, error) {
 	r.got = in
+	r.calls++
 	return &db.RecordedFinding{FindingID: 7, NodeID: 11, Traffic: &db.FindingTraffic{FindingID: 7}}, nil
 }
 

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -65,6 +66,8 @@ type TaskDTO struct {
 	ArchiveBlockedBy    string             `json:"archive_blocked_by_task_id,omitempty"`
 	CompanyIDs          []int64            `json:"company_ids"`
 	CoverageEnabled     bool               `json:"coverage_enabled"` // asset coverage feature switch (fixed at creation)
+	ControlMode         string             `json:"control_mode"`
+	SandboxRequired     bool               `json:"sandbox_required,omitempty"` // required by the task, independent of server availability
 	TaskMode            string             `json:"task_mode"`
 	CoverageProfile     string             `json:"coverage_profile,omitempty"`
 	CoverageRiskClasses []string           `json:"coverage_risk_classes,omitempty"`
@@ -176,6 +179,8 @@ func taskDTO(t *Task, status string) TaskDTO {
 		SourceTaskIDs:       sourceIDs,
 		CompanyIDs:          lifecycle.CompanyIDs,
 		CoverageEnabled:     t.CoverageEnabled,
+		ControlMode:         cmp.Or(t.ControlMode, db.ControlModeInternal),
+		SandboxRequired:     t.ControlMode == db.ControlModeExternal,
 		TaskMode:            t.TaskMode,
 		CoverageProfile:     t.CoverageProfile,
 		CoverageRiskClasses: t.CoverageRiskClasses,

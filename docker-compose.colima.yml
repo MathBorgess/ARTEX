@@ -1,0 +1,25 @@
+# Opt-in Colima overlay. Use after docker-compose.desktop.yml through
+# scripts/colima_compose.py, which supplies the names and daemon-side paths of
+# the existing or newly created volumes. The runner needs the same data volume
+# as artex; macOS bind mounts cannot reliably enforce the ownership policy.
+services:
+  artex-runner:
+    volumes: !override
+      - /var/run/docker.sock:/var/run/docker.sock
+      - data:/app/data
+    environment:
+      ARTEX_HOST_WORKSPACE_ROOT: ${ARTEX_HOST_WORKSPACE_ROOT:?Use scripts/colima_compose.py}
+      ARTEX_HOST_AUDIT_ROOT: ${ARTEX_HOST_AUDIT_ROOT:?Use scripts/colima_compose.py}
+      # Only the path is passed. The keys volume is never mounted in the runner.
+      ARTEX_HOST_KEYS_ROOT: ${ARTEX_HOST_KEYS_ROOT:?Use scripts/colima_compose.py}
+
+volumes:
+  data:
+    name: ${ARTEX_COLIMA_DATA_VOLUME:?Use scripts/colima_compose.py}
+    external: true
+  keys:
+    name: ${ARTEX_COLIMA_KEYS_VOLUME:?Use scripts/colima_compose.py}
+    external: true
+  skills:
+    name: ${ARTEX_COLIMA_SKILLS_VOLUME:?Use scripts/colima_compose.py}
+    external: true

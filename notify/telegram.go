@@ -186,7 +186,7 @@ func telegramBatchLineRaw(it Item, idx int, lim Limits) string {
 // total — otherwise readers would take the number in the header for the whole
 // batch.
 func telegramBatchTitle(m Message, items []Item, total int) string {
-	title := fmt.Sprintf("Vulnerability digest · %d total", total)
+	title := fmt.Sprintf("Finding updates · %d total", total)
 	if extra := total - len(items); extra > 0 {
 		title += fmt.Sprintf(" (showing the first %d, %d more in the next message)", len(items), extra)
 	}

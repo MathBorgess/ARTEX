@@ -121,7 +121,7 @@ function StatCard({
   );
 }
 
-export function OverviewTab({ taskId }: { taskId: string }) {
+export function OverviewTab({ taskId, external }: { taskId: string; external: boolean }) {
   const [state, dispatch] = React.useReducer(overviewTabReducer, initialOverviewTabState);
   const { data, rerunning, modelTokens } = state;
   const { task, stats, intents, findings, coverage, frontier } = data;
@@ -804,7 +804,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           )}
         </CardContent>
       </Card>
-      <TaskInterceptRulesCard taskId={taskId} />
+      <TaskInterceptRulesCard taskId={taskId} external={external} />
       {task?.task_mode === "coverage" && frontier && (
         <Card>
           <CardHeader>
@@ -1239,7 +1239,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           <CardContent className="grid grid-cols-2 gap-3 text-sm">
             <div>
               <div className="text-2xl font-semibold tabular-nums text-red-600">{taskFindings.length}</div>
-              <div className="text-xs text-muted-foreground">{t("Confirmed vulnerabilities")}</div>
+              <div className="text-xs text-muted-foreground">{t("Recorded findings")}</div>
             </div>
             <div>
               <div className="text-2xl font-semibold tabular-nums text-blue-600">{running.length}</div>
@@ -1321,7 +1321,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
       {/* Stat cards */}
       <div className="grid grid-cols-2 gap-4 lg:grid-cols-3">
         <StatCard label={t("Open intents")} value={open.length} icon={ShieldCheckIcon} sub={t("frontier open")} />
-        <StatCard label={t("Confirmed findings")} value={taskFindings.length} icon={BugIcon} sub={t("this task")} />
+        <StatCard label={t("Recorded findings")} value={taskFindings.length} icon={BugIcon} sub={t("this task")} />
         <StatCard
           label={t("Total intents")}
           value={intents.length}
@@ -1651,7 +1651,7 @@ const TASK_RULE_KIND_LABEL: Record<AssetInterceptKind, string> = Object.fromEntr
 
 // TaskInterceptRulesCard manages "task-level asset intercept / allow rules" on the task detail overview:
 // list + add + inline edit + delete + enable toggle. Rules apply to this task only and never enter the global table.
-function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
+function TaskInterceptRulesCard({ taskId, external }: { taskId: string; external: boolean }) {
   const [state, dispatch] = React.useReducer(taskInterceptRulesCardReducer, initialTaskInterceptRulesCardState);
   const { rules } = state;
   const { pending: busy, error: err } = state.requests.save;
@@ -1850,7 +1850,7 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
             id={`task-target-gate-${taskId}`}
             aria-describedby={`task-target-gate-note-${taskId}`}
             checked={targetGate === true}
-            disabled={gateBusy || targetGate === undefined || taskFinished}
+            disabled={external || gateBusy || targetGate === undefined || taskFinished}
             onCheckedChange={(checked) => void toggleTargetGate(checked)}
           />
           <label htmlFor={`task-target-gate-${taskId}`} className="cursor-pointer font-medium">
@@ -1902,7 +1902,7 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
             id={`task-turbo-${taskId}`}
             aria-describedby={`task-turbo-note-${taskId}`}
             checked={turbo === true}
-            disabled={turboBusy || typeof turbo !== "boolean" || taskFinished}
+            disabled={external || turboBusy || typeof turbo !== "boolean" || taskFinished}
             onCheckedChange={(checked) => void toggleTurbo(checked)}
           />
           <label htmlFor={`task-turbo-${taskId}`} className="cursor-pointer font-medium">

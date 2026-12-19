@@ -52,9 +52,12 @@ import { api } from "@/lib/api";
 import { setVisibleInterval } from "@/lib/polling";
 import type { LLMProfile, Task } from "@/lib/types";
 
+import { ExternalSessions } from "./_components/external-sessions";
+import { ExternalVisual } from "./_components/external-visual";
 import { ScopeApprovalBanner } from "./_components/scope-approval-banner";
 import { initialTaskDetailState, taskDetailReducer } from "./_state/task-detail.reducer";
 import { initTaskLLMControlState, type TaskLLMDraft, taskLLMControlReducer } from "./_state/task-llm-control.reducer";
+import { useExternalLedger } from "./_state/use-external-ledger";
 import { AssetsTab } from "./_tabs/assets-tab";
 import { BroadcastTab } from "./_tabs/broadcast-tab";
 import { CoverageGraphTab } from "./_tabs/coverage-graph-tab";
@@ -245,16 +248,23 @@ function TaskLLMControl({ task, profiles, onUpdated }: { task: Task; profiles: L
 }
 
 function TaskDetailInner() {
+  const id = useSearchParams().get("id") ?? "";
+  return <TaskDetail key={id} id={id} />;
+}
+
+function TaskDetail({ id }: { id: string }) {
   const router = useRouter();
-  const searchParams = useSearchParams();
-  const id = searchParams.get("id") ?? "";
   const [state, dispatch] = React.useReducer(taskDetailReducer, initialTaskDetailState);
   const { task, paused, loaded } = state.detail;
+  const [snapshotError, setSnapshotError] = React.useState("");
   const [tab, setTab] = useQueryState(
     "tab",
     "sessions",
     TABS.map((tab) => tab.value),
   );
+  const external = task?.control_mode === "external";
+  const ledger = useExternalLedger(external && ["sessions", "graph", "broadcast"].includes(tab) ? id : undefined);
+  const [cursor, seek] = React.useState<number>();
   const { pendingSummary, profiles } = state;
   const interceptPendingCount = pendingSummary.total;
   const archiving = state.requests.archive.pending;
@@ -301,6 +311,7 @@ function TaskDetailInner() {
     Promise.all([api.task(id), api.stats(id).catch(() => null)])
       .then(([task, s]) => {
         if (taskLoadInFlight.current !== id) return;
+        setSnapshotError("");
         const base = { ...task };
         const at = s?.active_task;
         if (at) {
@@ -312,8 +323,9 @@ function TaskDetailInner() {
         }
         dispatch({ type: "detailChanged", patch: { task: base, paused: at?.paused ?? base.paused ?? false } });
       })
-      .catch(() => {
-        // Keep the last rendered task state during a transient poll failure.
+      .catch((error) => {
+        // Keep the last snapshot but flag stale connection and loop state.
+        setSnapshotError(t("Load failed: {error}", { error: (error as Error).message }));
       })
       .finally(() => {
         if (taskLoadInFlight.current === id) {
@@ -412,7 +424,7 @@ function TaskDetailInner() {
   }
   // Planner recovery states worth an operator's eye; a terminal task no longer plans.
   const planning =
-    !terminal && task.planning && ["stalled", "retrying", "needs_attention"].includes(task.planning.state)
+    !external && !terminal && task.planning && ["stalled", "retrying", "needs_attention"].includes(task.planning.state)
       ? task.planning
       : null;
   const engineMode = paused ? "paused" : (task.engine_mode ?? "idle");
@@ -460,7 +472,11 @@ function TaskDetailInner() {
             {task.id}
           </code>
           <Separator orientation="vertical" className="mx-1 hidden h-4 sm:block" />
-          <TaskLLMControl task={task} profiles={profiles} onUpdated={load} />
+          {external ? (
+            <span className="text-xs text-muted-foreground">{t("External harness")}</span>
+          ) : (
+            <TaskLLMControl task={task} profiles={profiles} onUpdated={load} />
+          )}
           <StatusBadge domain={terminal ? "task" : "engine"} value={terminal ? task.status : engineMode} dot />
           {planning && (
             <>
@@ -557,16 +573,35 @@ function TaskDetailInner() {
       {/* Tab content */}
       <div className="flex-1 p-4 lg:p-6">
         <TabsContent value="sessions" className="mt-0">
-          <SessionsTab taskId={id} taskPaused={task?.status === "paused"} pendingIntercepts={pendingSummary.agents} />
+          {external ? (
+            <>
+              {snapshotError && (
+                <p role="alert" className="mb-3 text-destructive">
+                  {snapshotError}
+                </p>
+              )}
+              <ExternalSessions {...ledger} task={task} stale={!!snapshotError} />
+            </>
+          ) : (
+            <SessionsTab taskId={id} taskPaused={task.status === "paused"} pendingIntercepts={pendingSummary.agents} />
+          )}
         </TabsContent>
         <TabsContent value="overview" className="mt-0">
-          <OverviewTab taskId={id} />
+          <OverviewTab taskId={id} external={external} />
         </TabsContent>
         <TabsContent value="graph" className="mt-0">
-          <GraphTab taskId={id} />
+          {external ? (
+            <ExternalVisual {...ledger} view="graph" cursor={cursor} seek={seek} stale={!!snapshotError} />
+          ) : (
+            <GraphTab taskId={id} />
+          )}
         </TabsContent>
         <TabsContent value="broadcast" className="mt-0">
-          <BroadcastTab taskId={id} />
+          {external ? (
+            <ExternalVisual {...ledger} view="broadcast" cursor={cursor} seek={seek} stale={!!snapshotError} />
+          ) : (
+            <BroadcastTab taskId={id} />
+          )}
         </TabsContent>
         <TabsContent value="dreamer" className="mt-0">
           <DreamerSettings key={id} taskId={id} />

@@ -91,6 +91,15 @@ type Advisor func(ctx context.Context, toolName string, input []byte) (message s
 
 type advisorKey struct{}
 
+type noModelJudgeKey struct{}
+
+// WithoutModelJudge denies a call that would enter the model fallback.
+// The check belongs at the point of use: rule bindings may change during
+// external approval. It never converts an unresolved decision into an allow.
+func WithoutModelJudge(ctx context.Context) context.Context {
+	return context.WithValue(ctx, noModelJudgeKey{}, true)
+}
+
 // WithAdvisor returns a context whose tool calls are put to a after the
 // guard's checks. A nil advisor leaves ctx as it is.
 func WithAdvisor(ctx context.Context, a Advisor) context.Context {
@@ -261,6 +270,9 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event, cmd string, d
 		if dec, ok := g.interceptor.Match(ev.ToolName, ev.Input); ok {
 			d.consider(dec, ev.ToolName, ev.Input, true)
 		} else if !d.ok {
+			if ctx.Value(noModelJudgeKey{}) == true {
+				return g.block(ev.ToolName, systemBlockMessage("Model review unavailable for this session"), cmd)
+			}
 			// No rule matched. Ask the LLM fallback judge (if enabled); when it is off
 			// or unwired, keep current behavior and allow.
 			dec, _ := g.interceptor.Judge(ctx, ev.ToolName, ev.Input)

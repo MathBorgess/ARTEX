@@ -6,7 +6,7 @@ const (
 	KindGoal    = "goal"    // a task objective
 	KindIntent  = "intent"  // an exploration direction (planner-generated)
 	KindFact    = "fact"    // a worker's exploration result/conclusion (incl. negative results), tied to its intent
-	KindFinding = "finding" // a confirmed vulnerability (report_finding), distinct from a fact
+	KindFinding = "finding" // an agent-reported vulnerability claim (report_finding), distinct from a fact
 	KindHint    = "hint"
 	KindDigest  = "digest" // a compressed fold of cold intents/facts (cold-digest-spec §1); lossless — members kept, restorable by id
 )

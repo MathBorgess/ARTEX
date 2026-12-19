@@ -27,6 +27,11 @@ type goalSpec struct {
 //
 // Asynchronous (goroutine) so the caller returns immediately; both paths behave the same: the task exists in seconds and goals decompose in the background.
 func (s *Server) launchTask(t *Task, seedText string, seedFirstIntent bool) {
+	// External tasks wait for explicit input. In particular, even seeding
+	// and fingerprinting would infer targets from untrusted free text.
+	if !t.internalControl() {
+		return
+	}
 	if !s.engine.beginTaskOperation(t.ID) {
 		return
 	}
@@ -42,6 +47,9 @@ func (s *Server) launchTask(t *Task, seedText string, seedFirstIntent bool) {
 }
 
 func (s *Server) startTaskEngine(t *Task) {
+	if !t.internalControl() {
+		return
+	}
 	ctx := s.engine.execContextFor(s.ctx, t.ID)
 	if ctx.Err() != nil || s.engine.IsDeleting(t.ID) {
 		return
@@ -84,7 +92,7 @@ func (s *Server) startTaskEngine(t *Task) {
 }
 
 func (s *Server) occupiesConcurrencySlot(t *Task) bool {
-	if t == nil {
+	if !t.internalControl() {
 		return false
 	}
 	lifecycle := t.lifecycleSnapshot()
@@ -129,6 +137,23 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused, blockTimeout
 	if t == nil {
 		return false, fmt.Errorf("task not found")
 	}
+	if !t.internalControl() {
+		// Only an explicit operator resume can lift this pause. Probe the
+		// runner outside the scheduler lock, then recheck lifecycle below.
+		if t.ControlMode != db.ControlModeExternal || !requirePaused {
+			return false, db.ErrExternalLLM
+		}
+		if err := s.checkExternalSandbox(s.ctx); err != nil {
+			return false, db.ErrExternalSandbox
+		}
+		if !t.targetGate.Load() || t.turbo.Load() {
+			return false, db.ErrExternalPosture
+		}
+		info, err := taskSandboxRunInfoChecked(s.m.pg, s.m.dir, t.ID)
+		if err != nil || len(info.ScopeDomains)+len(info.ScopeCIDRs) == 0 {
+			return false, db.ErrExternalScope
+		}
+	}
 	if mode != "bootstrap" {
 		mode = "resume"
 	}
@@ -159,11 +184,23 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused, blockTimeout
 		if !lifecycle.Paused && (!s.engine.IsPaused(t.ID) || lifecycle.Queued) {
 			return false, fmt.Errorf("only a paused task can be resumed")
 		}
-		mode = s.resumeAdmissionMode(t)
+		if t.internalControl() {
+			mode = s.resumeAdmissionMode(t)
+		}
 	}
 	wasTerminal := isTerminalStatus(lifecycle.Status)
 	if !wasTerminal && s.engine.isSettling(t.ID) {
 		return false, fmt.Errorf("task %s is settling and cannot be admitted", t.ID)
+	}
+	if !t.internalControl() {
+		// Waiting for the controller consumes no internal LLM slot and
+		// must never enter the planner bootstrap queue.
+		if err := s.m.ApplyTaskAdmission(t.ID, lifecycle.Status, lifecycle.Status, false, "resume", false); err != nil {
+			return false, err
+		}
+		s.engine.refreshTaskDeadline(t)
+		s.engine.Resume(t)
+		return false, nil
 	}
 	if blockTimeoutRevive && lifecycle.Status == "timeout" {
 		return false, fmt.Errorf("task %s is timed out and cannot be revived automatically", t.ID)
@@ -269,6 +306,9 @@ func (s *Server) hasReadyQueuedTask(excludeID string) bool {
 }
 
 func (s *Server) startAdmittedTask(t *Task, mode string) {
+	if !t.internalControl() {
+		return
+	}
 	if mode == "bootstrap" {
 		if !s.engine.beginTaskOperation(t.ID) {
 			return
@@ -305,7 +345,7 @@ func (s *Server) reconcileConcurrency() {
 	if enabled {
 		for _, task := range s.m.List() {
 			lifecycle := task.lifecycleSnapshot()
-			if lifecycle.Queued || lifecycle.Paused || s.engine.IsPaused(task.ID) || s.engine.IsDeleting(task.ID) ||
+			if !task.internalControl() || lifecycle.Queued || lifecycle.Paused || s.engine.IsPaused(task.ID) || s.engine.IsDeleting(task.ID) ||
 				isTerminalStatus(lifecycle.Status) || s.engine.ReadyFor(task) || s.engine.ActiveLLMCalls(task.ID) > 0 {
 				continue
 			}
@@ -329,7 +369,7 @@ func (s *Server) reconcileConcurrency() {
 	queued := []queuedTask{}
 	for _, task := range s.m.List() {
 		lifecycle := task.lifecycleSnapshot()
-		if lifecycle.Queued && !task.localPauseIncomplete && !isTerminalStatus(lifecycle.Status) {
+		if task.internalControl() && lifecycle.Queued && !task.localPauseIncomplete && !isTerminalStatus(lifecycle.Status) {
 			queued = append(queued, queuedTask{task: task, lifecycle: lifecycle})
 		}
 	}
@@ -427,6 +467,9 @@ func (s *Server) reviveTaskFromAgent(t *Task) {
 func (s *Server) createGoals(ctx context.Context, t *Task, emit func(db.Activity)) ([]goalSpec, error) {
 	if t == nil {
 		return nil, fmt.Errorf("task is nil")
+	}
+	if !t.internalControl() {
+		return nil, db.ErrExternalLLM
 	}
 	if strings.TrimSpace(t.Goal) == "" {
 		return nil, fmt.Errorf("task %s has empty goal", t.ID)

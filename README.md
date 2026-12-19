@@ -528,6 +528,11 @@ Layer `docker-compose.desktop.yml` over the base file to swap those three host b
 Docker-managed named volumes, which live inside the VM's own filesystem where the server's
 permission hardening takes effect, so isolation stays **enabled** (no `-dev-insecure-no-isolation`):
 
+For Colima on macOS, use the [Colima setup](INSTALL.md#macos-with-colima). It
+also gives the runner the same named data volume and the daemon-side paths
+needed to mount task workspaces safely; the Desktop overlay alone changes only
+the ARTEX container.
+
 If you are migrating an **existing bind-mount deployment** whose Postgres database already holds
 encrypted secrets, seed the named `keys` and `data` volumes **before the first `up`** (or set
 `ARTEX_SECRET_KEY`), otherwise ARTEX will refuse to start against a database with sealed secrets and

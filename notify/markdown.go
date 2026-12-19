@@ -92,10 +92,10 @@ func markdownLabel(s string) string { return markdownText(s, 0) }
 // backslashes like `\(1\)`.
 func markdownTitle(m Message) string {
 	if m.Batch {
-		return fmt.Sprintf("Vulnerability digest · %d total", len(m.Items))
+		return fmt.Sprintf("Finding updates · %d total", len(m.Items))
 	}
 	if len(m.Items) == 0 {
-		return "Vulnerability notification"
+		return "Finding notification"
 	}
 	it := m.Items[0]
 	return withSeverityEscaped("[%s] %s", it.Severity, OneLine(it.Title(), 0), func(s string) string {
@@ -160,9 +160,9 @@ func markdownBody(m Message, maxBytes int) (string, int) {
 func markdownBatchIntro(m Message, items []Item, total int) string {
 	var b strings.Builder
 	if m.WindowMinutes > 0 {
-		fmt.Fprintf(&b, "**%d new vulnerabilities in the last %d minutes**", total, m.WindowMinutes)
+		fmt.Fprintf(&b, "**%d finding updates in the last %d minutes**", total, m.WindowMinutes)
 	} else {
-		fmt.Fprintf(&b, "**%d new vulnerabilities**", total)
+		fmt.Fprintf(&b, "**%d finding updates**", total)
 	}
 	if extra := total - len(items); extra > 0 {
 		fmt.Fprintf(&b, " (this message shows the first %d, the remaining %d will continue in the next message)", len(items), extra)
