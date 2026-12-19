@@ -435,12 +435,12 @@ function NodeDetailSheet({
   const Icon = meta?.icon;
   // A finding's legacy graph state is "confirmed" at registration, before
   // review. Keep the raw state in the copyable JSON, but label it honestly here.
-  const status =
-    node?.type === "finding" && node.state === "confirmed"
-      ? t("Reported")
-      : node && isUnverifiedFact(node)
-        ? t("Unverified")
-        : node?.state;
+  let status = node?.state;
+  if (node?.type === "finding" && node.state === "confirmed") {
+    status = t("Reported");
+  } else if (node && isUnverifiedFact(node)) {
+    status = t("Unverified");
+  }
   const raw = node ? JSON.stringify(node, null, 2) : "";
   const memberIds = node ? digestMemberIds(node) : [];
   const members = memberIds.map((id) => nodesById.get(id)).filter((m): m is TaskNode => !!m);
